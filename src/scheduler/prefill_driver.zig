@@ -1435,9 +1435,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const mtp_pass = takeOwned(generate_mod.MtpRestored, &sp.mtp_restored);
             if (slot.model.prefix_cache) |*hc| hc.donateCheckout(@intFromPtr(slot.raw));
             if (hot_checked_out) slot.cache.adoptRestored();
+            var run_prefill_tokens = prefill_tokens;
             if (slot.mongrel_kv) |mk| {
                 const has_vision = slot.vision_embeddings.* != null or slot.deferred_media != null;
-                _ = try mongrelkv_hydrate.hydrateBuffers(
+                const prefix_consumed = try mongrelkv_hydrate.hydrateBuffers(
                     slot.allocator,
                     slot.model.handle.?,
                     slot.cache,
@@ -1448,6 +1449,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     has_vision,
                     mk,
                 );
+                run_prefill_tokens = slot.full_prompt[prefix_consumed..];
             }
             const pricing_opt = sp.pricing();
             sp.cp_stride = cp_stride;
@@ -1457,7 +1459,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 slot.allocator,
                 xfm_ptr,
                 slot.model.tokenizer.?,
-                prefill_tokens,
+                run_prefill_tokens,
                 slot.max_tokens,
                 slot.sampling,
                 slot.eos_token_ids,

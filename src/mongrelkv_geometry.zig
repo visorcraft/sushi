@@ -9,7 +9,19 @@ const mongrelkv = @import("mongrelkv/root.zig");
 /// Routes concrete architecture capabilities through `src/arch/meta.zig` so shared
 /// production code stays architecture-agnostic and fails closed on unsupported hybrids.
 pub fn fromModelConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mongrelkv.LayerSpec) mongrelkv.ModelGeometry {
-    const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), layer_buf.len);
+    // Fail closed if the model exceeds the static layer buffer or enables looped extra passes
+    // (Looped Qwen4 carries extra-pass `LoopLayerExtra` state not present in `MHSP`).
+    if (cfg.num_hidden_layers > layer_buf.len or cfg.loop.active) {
+        return .{
+            .arch = .other,
+            .model_type = cfg.model_type,
+            .num_hidden_layers = cfg.num_hidden_layers,
+            .hidden_size = cfg.hidden_size,
+            .vocab_size = cfg.vocab_size,
+            .max_context = cfg.max_position_embeddings,
+        };
+    }
+    const n_layers: usize = @intCast(cfg.num_hidden_layers);
     const arch: mongrelkv.ArchFamily = switch (arch_meta.mongrelkvKindOfModelType(cfg.model_type)) {
         .hybrid_mhsp => .hybrid_mhsp,
         .unsupported => .other,

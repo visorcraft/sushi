@@ -88,6 +88,7 @@ pub fn resolveMongrelKv(
     root: std.json.ObjectMap,
     lm: *const LoadedModel,
     is_anthropic: bool,
+    is_completions: bool,
 ) !bool {
     if (!mongrelkv.request.hasAnyField(root)) return true;
     stream.clearMongrelKv();
@@ -98,8 +99,8 @@ pub fn resolveMongrelKv(
     var layer_buf: [128]mongrelkv.LayerSpec = undefined;
     const geo = mongrelkv_geometry.fromModelConfig(cfg, &layer_buf);
     const model_dir: ?[]const u8 = if (lm.path.len > 0) lm.path else null;
-    if (mongrelkv.request.prepareForRequest(allocator, root, stream.mongrel_kv_cfg, &geo, model_dir, false, &stream.mongrel_kv)) |rej| {
-        try sendInvalidRequest(allocator, stream, is_anthropic, rej.message);
+    if (mongrelkv.request.prepareForRequest(allocator, root, stream.mongrel_kv_cfg, &geo, model_dir, false, is_completions, &stream.mongrel_kv)) |rej| {
+        try sendInvalidRequest(allocator, stream, is_anthropic, rej.msg);
         return false;
     }
     return true;
@@ -484,7 +485,7 @@ pub fn admitAndArm(
     }
 
     if (stream.mongrel_kv) |mk| {
-        if (mk.staged.pos_offset > 0 and (out.media.deferred != null or out.media.vision_embeddings != null)) {
+        if (mk.staged.pos_offset > 0 and (out.media.deferred != null or out.media.chain.len > 0)) {
             try sendInvalidRequest(allocator, stream, params.is_anthropic, "mongrel_kv_pos_offset > 0 is incompatible with multimodal inputs");
             return false;
         }
@@ -511,7 +512,7 @@ pub fn admitAndArm(
         stream,
         params.max_tokens,
         params.client_max_tokens,
-        prompt_ids.len,
+        effective_prompt_len,
         effective_ctx,
     );
 

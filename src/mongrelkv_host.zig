@@ -94,7 +94,10 @@ pub fn readHmacKeyFile(allocator: std.mem.Allocator, path: []const u8) KeyReadEr
 }
 
 /// Resolve CLI flags into an immutable launch-time `LaunchConfig`.
-/// Returns `null` when disabled (zero overhead on standard serving paths) or on refused startup flags (fail closed).
+/// Matches Sushi's `adaptive_config.Config.load` fail-closed disable convention (`[MONGRELKV-OFF]`):
+/// returns `null` when disabled (zero overhead on standard serving paths) or when any explicit
+/// `--enable-mongrel-kv-*` / `--mongrel-kv-*` flag fails validation so misconfigured credentials
+/// never fall back to weaker policy.
 pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) ?LaunchConfig {
     const any_set = flags.dirs.len > 0 or flags.hmac_key_file != null or
         flags.system_prompt_sha256 != null or flags.base_fingerprint != null or flags.allow_inline;
@@ -113,7 +116,7 @@ pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) ?LaunchConfig {
         };
         for (flags.dirs, 0..) |d, i| {
             if (d.len == 0 or std.mem.indexOfScalar(u8, d, 0) != null) {
-                log.err("[mongrelkv] --enable-mongrel-kv-dir path must be non-empty without NUL bytes\n", .{});
+                log.err("[MONGRELKV-OFF] --enable-mongrel-kv-dir path must be non-empty without NUL bytes\n", .{});
                 cfg.deinit();
                 return null;
             }
@@ -127,7 +130,7 @@ pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) ?LaunchConfig {
 
     if (flags.hmac_key_file) |kf| {
         cfg.hmac_key = readHmacKeyFile(a, kf) catch |err| {
-            log.err("[mongrelkv] --mongrel-kv-hmac-key-file {s} refused: {s}\n", .{ kf, keyReadReason(err) });
+            log.err("[MONGRELKV-OFF] --mongrel-kv-hmac-key-file {s} refused: {s}\n", .{ kf, keyReadReason(err) });
             cfg.deinit();
             return null;
         };
@@ -135,7 +138,7 @@ pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) ?LaunchConfig {
 
     if (flags.system_prompt_sha256) |s| {
         const norm = mongrelkv.security.normalizeHex64(s) catch {
-            log.err("[mongrelkv] --mongrel-kv-system-prompt-sha256 must be 64 hex chars\n", .{});
+            log.err("[MONGRELKV-OFF] --mongrel-kv-system-prompt-sha256 must be 64 hex chars\n", .{});
             cfg.deinit();
             return null;
         };
@@ -147,7 +150,7 @@ pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) ?LaunchConfig {
 
     if (flags.base_fingerprint) |b| {
         const norm = mongrelkv.security.normalizeHex64(b) catch {
-            log.err("[mongrelkv] --mongrel-kv-base-fingerprint must be 64 hex chars\n", .{});
+            log.err("[MONGRELKV-OFF] --mongrel-kv-base-fingerprint must be 64 hex chars\n", .{});
             cfg.deinit();
             return null;
         };

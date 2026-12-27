@@ -110,7 +110,7 @@ pub fn handleChatCompletions(
     if (!try request_ingress.resolveAblation(allocator, stream, root.get("ablation"), config)) return;
 
     const req = (try request_ingress.checkFields(.chat, allocator, stream, root, "/v1/chat/completions", false)) orelse return;
-    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, false)) return;
+    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, false, false)) return;
     defer stream.clearMongrelKv();
 
     // `request_ingress.parseBodyObject` parses once with `.parse_numbers = false`, so `root`
@@ -350,8 +350,8 @@ pub fn handleChatCompletions(
     var enable_thinking = if (stream.mongrel_kv != null) false else thinking.enable;
     if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, false)) return;
     // Reasoning budget (max tokens in <think> block, -1 = unlimited).
-    const reasoning_budget: i32 = thinking.budget;
-    const template_effort = thinking.template;
+    const reasoning_budget: i32 = if (stream.mongrel_kv != null) -1 else thinking.budget;
+    const template_effort = if (stream.mongrel_kv != null) null else thinking.template;
 
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 

@@ -428,7 +428,7 @@ pub fn handleAnthropicMessages(
     const root = parsed.object;
 
     const req = (try request_ingress.checkFields(.messages, allocator, stream, root, "/v1/messages", true)) orelse return;
-    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, true)) return;
+    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, true, false)) return;
     defer stream.clearMongrelKv();
 
     // The Anthropic API requires max_tokens; an omitted one takes the filled budget like every surface.
@@ -726,8 +726,8 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     // An absent `thinking` object takes the arch default; a present one decides (`request_policy.anthropicThinking`).
     const thinking = request_policy.anthropicThinking(req, effort_cfg, config, &effort_snap);
     const enable_thinking = if (stream.mongrel_kv != null) false else thinking.enable;
-    const reasoning_budget = thinking.budget;
-    const effort_word = thinking.template;
+    const reasoning_budget: i32 = if (stream.mongrel_kv != null) -1 else thinking.budget;
+    const effort_word = if (stream.mongrel_kv != null) null else thinking.template;
     if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, true)) return false;
 
     // `output_config.format` json_schema — the same two-layer enforcement as

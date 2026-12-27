@@ -279,14 +279,9 @@ fn prefillPrefixBeforeHydration(
     defer allocator.free(ids_i32);
     for (prefix_ids, 0..) |id, idx| ids_i32[idx] = @intCast(id);
 
-    const prev_prefill = ctx.prefill;
-    const prev_no_logits = ctx.no_logits;
-    ctx.prefill = true;
-    ctx.no_logits = true;
-    defer {
-        ctx.prefill = prev_prefill;
-        ctx.no_logits = prev_no_logits;
-    }
+    const prev_skip_lm_head = ctx.skip_lm_head;
+    ctx.skip_lm_head = true;
+    defer ctx.skip_lm_head = prev_skip_lm_head;
 
     var pos: usize = 0;
     while (pos < ids_i32.len) {
