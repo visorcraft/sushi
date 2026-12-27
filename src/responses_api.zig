@@ -497,7 +497,7 @@ fn resolveResponsesReasoning(
         word_cfg = cfg;
     }
     const thinking = request_policy.responsesThinking(req, reasoning_cfg.enable, word_cfg, effort_named, config, effort_snap);
-    out.enable_thinking = thinking.enable;
+    out.enable_thinking = if (stream.mongrel_kv != null) false else thinking.enable;
     out.reasoning_budget = thinking.budget;
     out.template_effort = thinking.template;
     return true;
@@ -1153,6 +1153,8 @@ fn handleResponsesInner(
     };
 
     const req = (try request_ingress.checkFields(.responses, allocator, stream, root, "/v1/responses", false)) orelse return;
+    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, false)) return;
+    defer stream.clearMongrelKv();
     const input_val = root.get("input") orelse {
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
         return;

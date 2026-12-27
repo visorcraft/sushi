@@ -138,6 +138,13 @@ fn slotFailure(slot: *scheduler_mod.Slot) anyerror {
     server_state.slotRefusals().forward = slot.forward_refusal;
     if (slot.shutdown_cancelled.load(.acquire)) return error.ServerShutdown;
     if (slot.errorNameIs("MediaRefused")) return error.MediaRefused;
+    if (slot.errorNameIs("MongrelKvToctouMismatch")) return error.MongrelKvToctouMismatch;
+    if (slot.errorNameIs("MongrelKvUnsupportedKvQuant")) return error.MongrelKvUnsupportedKvQuant;
+    if (slot.errorNameIs("MongrelKvUnsupportedArchitecture")) return error.MongrelKvUnsupportedArchitecture;
+    if (slot.errorNameIs("MongrelKvInvalidOffset")) return error.MongrelKvInvalidOffset;
+    if (slot.errorNameIs("MongrelKvNonFinite")) return error.MongrelKvNonFinite;
+    if (slot.errorNameIs("MongrelKvGeometryMismatch")) return error.MongrelKvGeometryMismatch;
+    if (slot.errorNameIs("MongrelKvHydrationFailed")) return error.MongrelKvHydrationFailed;
     // A pre-prefill admission refusal is not an abandoned generation: the client gets a 400.
     if (slot.errorNameIs("PrefillDoesNotFit")) return error.PrefillDoesNotFit;
     if (slot.errorNameIs("TransientCapExceeded")) return error.TransientCapExceeded;
@@ -249,6 +256,28 @@ pub fn mapGenerationError(allocator: std.mem.Allocator, err: anyerror) !GenError
             .openai_type = "invalid_request_error",
             .anthropic_type = "invalid_request_error",
             .message = EMPTY_PROMPT_MSG,
+        },
+        error.MongrelKvToctouMismatch,
+        error.MongrelKvUnsupportedKvQuant,
+        error.MongrelKvUnsupportedArchitecture,
+        error.MongrelKvInvalidOffset,
+        error.MongrelKvNonFinite,
+        error.MongrelKvGeometryMismatch,
+        error.MongrelKvHydrationFailed,
+        => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = switch (err) {
+                error.MongrelKvToctouMismatch => "MongrelKV page failed TOCTOU integrity verification before hydration",
+                error.MongrelKvUnsupportedKvQuant => "MongrelKV hydration requires unquantized (dense) KV cache mode",
+                error.MongrelKvUnsupportedArchitecture => "MongrelKV page format is unsupported by the loaded model architecture",
+                error.MongrelKvInvalidOffset => "MongrelKV pos_offset is incompatible with the prompt length",
+                error.MongrelKvNonFinite => "MongrelKV page contains non-finite or out-of-range values for the target KV dtype",
+                error.MongrelKvGeometryMismatch => "MongrelKV page geometry does not match the active model cache",
+                else => "MongrelKV cache hydration failed",
+            },
         },
         // The shutdown drain ended a request that was queued or running, or refused one at submit.
         error.ServerShutdown, error.Shutdown => .{
@@ -721,6 +750,7 @@ pub fn nonStreamingViaScheduler(
         .media_chain = media_chain,
         .session_tag = if (conn) |c| c.session_tag else @splat(0),
         .ablation = if (conn) |c| c.ablation else null,
+        .mongrel_kv = if (conn) |c| c.takeMongrelKv() else null,
         .cache_key = cache_key,
         .kv_quant_config = kv_quant_override,
         .may_continue = thought != null and server_state.continueAfterThought(),

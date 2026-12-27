@@ -222,6 +222,7 @@ fn tagOfModel(xfm: *const Trunk) ?Tag {
 /// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (the arch's own eligibility,
 /// `packedPrefillEligible`); false for archs that declare none. Read by the inference loop's group formation.
 pub fn packedPrefillEligible(slot: *const Slot) bool {
+    if (slot.mongrel_kv != null) return false;
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.packed_prefill_eligible orelse return false;
     const view = slotViewConst(slot);

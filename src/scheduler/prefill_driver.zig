@@ -20,6 +20,8 @@ const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
+const mongrelkv = @import("../mongrelkv/root.zig");
+const mongrelkv_hydrate = @import("../mongrelkv_hydrate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const prefix_ops = @import("prefix_ops.zig");
@@ -100,6 +102,7 @@ pub const PrefillSlot = struct {
     vision_embeddings: *?mlx.mlx_array,
     deferred_media: ?*anyopaque = null,
     vision_key: u64 = 0,
+    mongrel_kv: ?*const mongrelkv.PreparedRequest = null,
     media_start: ?usize = null,
     media_chain: []const prefix_policy.MediaSpan = &.{},
     ring_cps: *prefix_cache_mod.SlotRingCps,
@@ -1241,10 +1244,16 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
             const hot_matched = sp.hot_matched;
             var hot_checked_out = sp.hot_checked_out;
-            const prefill_tokens: []const u32 = slot.full_prompt[hot_matched..];
+            var prefill_tokens: []const u32 = slot.full_prompt[hot_matched..];
             if (slot.model.prefix_cache) |*hc| hc.setLastRestored(sp.restored);
-            var cp_stride: u32 = walkCheckpointStride(slot.model);
-            var cp_max: u32 = slot.model.ssm_checkpoint_max;
+            var cp_stride: u32 = if (slot.mongrel_kv != null) 0 else walkCheckpointStride(slot.model);
+            var cp_max: u32 = if (slot.mongrel_kv != null) 0 else slot.model.ssm_checkpoint_max;
+
+            if (slot.mongrel_kv) |mk| {
+                const pos_off: usize = @intCast(mk.staged.pos_offset);
+                if (pos_off >= slot.full_prompt.len) return error.MongrelKvInvalidOffset;
+                prefill_tokens = if (pos_off > 0) slot.full_prompt[pos_off..] else slot.full_prompt;
+            }
 
             var admitted_prefill_chunk: u32 = 0;
             var evicted_live_bytes: u64 = 0;
@@ -1272,9 +1281,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                             return call(ctx);
                         }
                     };
+                    const billed_seq = slot.full_prompt.len + if (slot.mongrel_kv) |mk| @as(usize, mk.staged.n_tokens) else 0;
                     var probe = Probe{
                         .cfg = cfg,
-                        .seq = slot.full_prompt.len,
+                        .seq = billed_seq,
                         .max_tokens = slot.max_tokens,
                         .kv_cfg = slot.cache.config,
                         .unchunked = prefill_plan.visionPrefillUnchunked(slot.vision_embeddings.* != null),
@@ -1411,7 +1421,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 .hc = if (slot.model.prefix_cache) |*p| p else null,
             };
 
-            if (slot.model.prefix_cache != null and slot.cache.swa_ring_window > 0) {
+            if (slot.mongrel_kv == null and slot.model.prefix_cache != null and slot.cache.swa_ring_window > 0) {
                 var at: [prefix_cache_mod.RING_MARKS_MAX]usize = undefined;
                 const positions = if (slot.model.tokenizer.?.specialTokenId(prefix_cache_mod.RING_MARK_TOKEN)) |im_start|
                     prefix_cache_mod.ringMarkPositions(slot.full_prompt, hot_matched, im_start, &at)
@@ -1425,6 +1435,20 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const mtp_pass = takeOwned(generate_mod.MtpRestored, &sp.mtp_restored);
             if (slot.model.prefix_cache) |*hc| hc.donateCheckout(@intFromPtr(slot.raw));
             if (hot_checked_out) slot.cache.adoptRestored();
+            if (slot.mongrel_kv) |mk| {
+                const has_vision = slot.vision_embeddings.* != null or slot.deferred_media != null;
+                _ = try mongrelkv_hydrate.hydrateBuffers(
+                    slot.allocator,
+                    slot.model.handle.?,
+                    slot.cache,
+                    slot.moe_seq_offset,
+                    slot.ssm_entries,
+                    slot.ctx,
+                    slot.full_prompt,
+                    has_vision,
+                    mk,
+                );
+            }
             const pricing_opt = sp.pricing();
             sp.cp_stride = cp_stride;
             sp.write_through_on = write_through_on;

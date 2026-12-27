@@ -109,6 +109,7 @@ test {
     _ = @import("workspace_fs.zig");
     _ = @import("adaptive_host_test.zig");
     _ = @import("adaptive_config.zig");
+    _ = @import("mongrelkv/conformance_test.zig");
     _ = @import("internal_mode_test.zig");
     _ = @import("cache_transfer_test.zig");
     _ = @import("tp/jaccl_test.zig");

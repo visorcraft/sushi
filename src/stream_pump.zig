@@ -146,6 +146,7 @@ pub fn submitSurfaceSlot(
         .media_chain = job.media_chain,
         .session_tag = if (stream) |c| c.session_tag else @splat(0),
         .ablation = if (stream) |c| c.ablation else null,
+        .mongrel_kv = if (stream) |c| c.takeMongrelKv() else null,
         .cache_key = job.cache_key,
         .kv_quant_config = job.kv_quant_override,
         .top_logprobs = job.top_logprobs,

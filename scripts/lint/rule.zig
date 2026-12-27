@@ -193,6 +193,7 @@ pub const shared_subdirs = [_][]const u8{
     "litegpu",
     "mcp",
     "model_load",
+    "mongrelkv",
     "prefix",
     "scheduler",
     "spec",

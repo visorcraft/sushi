@@ -106,6 +106,7 @@ pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
     const slot = initSlot(self, params) catch |err| {
         if (params.vision_embeddings) |ve| orphanVision(self, ve);
         if (params.deferred_media) |d| d.deinit();
+        if (params.mongrel_kv) |mk| mk.deinit();
         return err;
     };
     // The slot may own GPU arrays that only the inference thread frees.
@@ -144,6 +145,7 @@ pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitP
     const cont = initSlot(self, params) catch |err| {
         if (params.vision_embeddings) |ve| orphanVision(self, ve);
         if (params.deferred_media) |d| d.deinit();
+        if (params.mongrel_kv) |mk| mk.deinit();
         return err;
     };
     // The slot may own GPU arrays that only the inference thread frees.

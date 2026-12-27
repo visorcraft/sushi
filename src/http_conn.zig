@@ -367,12 +367,15 @@ pub const SocketWriter = struct {
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
 const ablation_mod = @import("ablation.zig");
+const mongrelkv = @import("mongrelkv/root.zig");
 
 pub const Conn = struct {
     ablation_key: ?[]const u8 = null,
     ablation_profiles: ?*const ablation_mod.Registry = null,
     ablation: ?ablation_mod.Active = null,
     ablation_selected: ?ablation_mod.Selected = null,
+    mongrel_kv_cfg: ?*const mongrelkv.LaunchConfig = null,
+    mongrel_kv: ?*mongrelkv.PreparedRequest = null,
     session_tag: [32]u8 = @splat(0),
     stream: std.Io.net.Stream,
     io: std.Io,
@@ -457,6 +460,8 @@ pub const Conn = struct {
         c.ablation_profiles = null;
         c.ablation = null;
         c.ablation_selected = null;
+        c.mongrel_kv_cfg = null;
+        c.mongrel_kv = null;
         c.session_tag = @splat(0);
         c.peer_gone = false;
         c.fin_probed = false;
@@ -468,6 +473,19 @@ pub const Conn = struct {
         c.max_tokens_cut_len = 0;
         c.served_model = null;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
+    }
+
+    pub fn clearMongrelKv(c: *Conn) void {
+        if (c.mongrel_kv) |mk| {
+            mk.deinit();
+            c.mongrel_kv = null;
+        }
+    }
+
+    pub fn takeMongrelKv(c: *Conn) ?*mongrelkv.PreparedRequest {
+        const mk = c.mongrel_kv;
+        c.mongrel_kv = null;
+        return mk;
     }
 
     pub fn wsBridge(c: *const Conn) ?*WsBridge {

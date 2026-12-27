@@ -119,6 +119,8 @@ pub fn handleCompletions(
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 
     const req = (try request_ingress.checkFields(.completions, allocator, stream, root, "/v1/completions", false)) orelse return;
+    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, false)) return;
+    defer stream.clearMongrelKv();
 
     if (echoRejectReason(req)) |reason| {
         log.warn("POST /v1/completions -> 400 (unsupported echo)\n", .{});

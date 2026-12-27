@@ -120,8 +120,15 @@ pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Val
 /// id) > the system prompt (OpenAI `messages[0]`, Anthropic `system`, Responses
 /// `instructions`) > 0 = anonymous. Text parts hash in order like `joinedTextParts`.
 pub fn requestCacheKey(root: std.json.ObjectMap) u64 {
-    if (root.get("prompt_cache_key")) |v| if (v == .string and v.string.len > 0)
+    if (root.get("prompt_cache_key")) |v| if (v == .string and v.string.len > 0) {
+        if (std.mem.startsWith(u8, v.string, "mongrelkv:")) {
+            var h = std.hash.Wyhash.init(1);
+            h.update("standard:");
+            h.update(v.string);
+            return h.final();
+        }
         return std.hash.Wyhash.hash(1, v.string);
+    };
     if (root.get("metadata")) |mv| if (mv == .object) {
         if (mv.object.get("user_id")) |v| if (v == .string and v.string.len > 0)
             return std.hash.Wyhash.hash(2, v.string);

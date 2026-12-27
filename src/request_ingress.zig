@@ -19,6 +19,8 @@ const http_conn = @import("http_conn.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
+const mongrelkv = @import("mongrelkv/root.zig");
+const mongrelkv_geometry = @import("mongrelkv_geometry.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
@@ -73,6 +75,32 @@ pub fn resolveAblation(a: std.mem.Allocator, conn: *Conn, field: ?std.json.Value
             try http_conn.sendErrorResponse(a, conn, if (r.code == 401) "401 Unauthorized" else "400 Bad Request", if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
             return false;
         },
+    }
+    return true;
+}
+
+/// Validate and stage any MongrelKV fields on the request body before rendering or admission.
+/// Fast-paths immediately (`hasAnyField == false`) before reading `lm.config` or allocating anything
+/// so standard requests incur zero overhead and embedded/config-less models remain unaffected.
+pub fn resolveMongrelKv(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    root: std.json.ObjectMap,
+    lm: *const LoadedModel,
+    is_anthropic: bool,
+) !bool {
+    if (!mongrelkv.request.hasAnyField(root)) return true;
+    stream.clearMongrelKv();
+    const cfg = lm.config orelse {
+        try sendInvalidRequest(allocator, stream, is_anthropic, "MongrelKV requires a loaded model configuration");
+        return false;
+    };
+    var layer_buf: [128]mongrelkv.LayerSpec = undefined;
+    const geo = mongrelkv_geometry.fromModelConfig(cfg, &layer_buf);
+    const model_dir: ?[]const u8 = if (lm.path.len > 0) lm.path else null;
+    if (mongrelkv.request.prepareForRequest(allocator, root, stream.mongrel_kv_cfg, &geo, model_dir, false, &stream.mongrel_kv)) |rej| {
+        try sendInvalidRequest(allocator, stream, is_anthropic, rej.message);
+        return false;
     }
     return true;
 }
@@ -455,16 +483,28 @@ pub fn admitAndArm(
         return false;
     }
 
-    if (prompt_ids.len >= effective_ctx) {
-        log.warn("POST {s} -> 400 (prompt {d} tokens leaves no generation room in ctx_size {d})\n", .{ params.route, prompt_ids.len, effective_ctx });
+    if (stream.mongrel_kv) |mk| {
+        if (mk.staged.pos_offset > 0 and (out.media.deferred != null or out.media.vision_embeddings != null)) {
+            try sendInvalidRequest(allocator, stream, params.is_anthropic, "mongrel_kv_pos_offset > 0 is incompatible with multimodal inputs");
+            return false;
+        }
+        if (mk.staged.pos_offset >= prompt_ids.len) {
+            try sendInvalidRequest(allocator, stream, params.is_anthropic, "mongrel_kv_pos_offset must be strictly less than prompt token length");
+            return false;
+        }
+    }
+
+    const effective_prompt_len: usize = prompt_ids.len + if (stream.mongrel_kv) |mk| @as(usize, mk.staged.n_tokens) else 0;
+    if (effective_prompt_len >= effective_ctx) {
+        log.warn("POST {s} -> 400 (prompt {d} tokens leaves no generation room in ctx_size {d})\n", .{ params.route, effective_prompt_len, effective_ctx });
         http.countRejected();
         var ovf_buf: [224]u8 = undefined;
-        const msg = generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills_policy.contextKvHold(params.config));
+        const msg = generation_stream.contextOverflowMessage(&ovf_buf, effective_prompt_len, effective_ctx, bills_policy.contextKvHold(params.config));
         try sendInvalidRequest(allocator, stream, params.is_anthropic, msg);
         return false;
     }
 
-    out.enable_mtp = request_admission.admitMtpForCtx(params.enable_mtp, prompt_ids.len);
+    out.enable_mtp = if (stream.mongrel_kv != null) false else request_admission.admitMtpForCtx(params.enable_mtp, prompt_ids.len);
 
     // Clamp max_tokens first: the memory guard bills the reserved generation headroom.
     out.effective_max_tokens = request_policy.clampMaxTokensFor(

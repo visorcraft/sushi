@@ -13,6 +13,7 @@ const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
+const mongrelkv = @import("../mongrelkv/root.zig");
 const prefill_driver = @import("prefill_driver.zig");
 const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const prefix_policy = @import("../prefix_policy.zig");
@@ -571,6 +572,8 @@ pub const SubmitParams = struct {
     /// Workload key for hot-cache eviction (0 = anonymous).
     session_tag: [32]u8 = @splat(0),
     ablation: ?@import("../arch/handle.zig").ablation.Active = null,
+    /// Staged MongrelKV page request; ownership transfers to the slot on submit.
+    mongrel_kv: ?*mongrelkv.PreparedRequest = null,
     cache_key: u64 = 0,
     /// Client supplied token ids directly: never respelled by `respellPrompt`.
     keep_ids: bool = false,
@@ -663,6 +666,8 @@ pub const Slot = struct {
     forward_refusal: ?forward_refusal_mod.Text = null,
     vision_key: u64,
     cache_key: u64 = 0,
+    /// Staged MongrelKV page request owned by the slot and freed in `deinit`.
+    mongrel_kv: ?*mongrelkv.PreparedRequest = null,
     /// Hot-cache entry restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     /// True when `restored_entry` was restored whole so reservation covers `e.tokens.len`.
@@ -810,6 +815,13 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
+        const has_mongrel_kv = params.mongrel_kv != null;
+        const effective_cache_key: u64 = if (params.mongrel_kv) |mk| blk: {
+            var h = std.hash.Wyhash.init(params.cache_key ^ mk.staged.cache_variant);
+            h.update(&mk.staged.isolation_salt);
+            break :blk h.final();
+        } else params.cache_key;
+
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -822,8 +834,9 @@ pub const Slot = struct {
             .vision_embeddings = params.vision_embeddings,
             .deferred_media = params.deferred_media,
             .vision_key = params.vision_key,
-            .cache_key = params.cache_key,
-            .may_continue = params.may_continue,
+            .cache_key = effective_cache_key,
+            .mongrel_kv = params.mongrel_kv,
+            .may_continue = if (has_mongrel_kv) false else params.may_continue,
             .continuation_of = params.continuation_of,
             .media_start = media_start,
             .media_chain = media_chain_owned,
@@ -840,18 +853,18 @@ pub const Slot = struct {
             .eos_token_ids = eos_owned,
             .max_tokens = params.max_tokens,
             .has_tools = params.has_tools,
-            .enable_thinking = params.enable_thinking,
-            .enable_drafter = params.enable_drafter,
-            .enable_mtp = params.enable_mtp,
-            .allow_batch_mtp = params.allow_batch_mtp,
+            .enable_thinking = if (has_mongrel_kv) false else params.enable_thinking,
+            .enable_drafter = if (has_mongrel_kv) false else params.enable_drafter,
+            .enable_mtp = if (has_mongrel_kv) false else params.enable_mtp,
+            .allow_batch_mtp = if (has_mongrel_kv) false else params.allow_batch_mtp,
             .return_progress = params.return_progress,
-            .mtp = params.mtp,
+            .mtp = if (has_mongrel_kv) null else params.mtp,
             .spec_cfg = .{
                 .timeout_ns = params.timeout_ns,
                 .drafter_block_size = params.drafter_block_size,
                 .mtp_depth = params.mtp_depth,
             },
-            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids } },
+            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = has_mongrel_kv } },
             .cached_tokens = params.cached_tokens,
             .state = .pending_prefill,
             .out_mu = .init,
@@ -908,6 +921,7 @@ pub const Slot = struct {
         if (self.ssm_entries) |entries| freeSsmEntries(self.allocator, self.model, entries, true);
         if (self.vision_embeddings) |ve| vision_queue.freeVisionArray(ve);
         if (self.deferred_media) |d| d.deinit();
+        if (self.mongrel_kv) |mk| mk.deinit();
         if (self.mrope.pos) |mp| self.allocator.free(mp);
         self.allocator.free(self.full_prompt);
         if (self.prediction_ids.len > 0) self.allocator.free(self.prediction_ids);

@@ -110,6 +110,8 @@ pub fn handleChatCompletions(
     if (!try request_ingress.resolveAblation(allocator, stream, root.get("ablation"), config)) return;
 
     const req = (try request_ingress.checkFields(.chat, allocator, stream, root, "/v1/chat/completions", false)) orelse return;
+    if (!try request_ingress.resolveMongrelKv(allocator, stream, root, lm, false)) return;
+    defer stream.clearMongrelKv();
 
     // `request_ingress.parseBodyObject` parses once with `.parse_numbers = false`, so `root`
     // already preserves client number spellings for messages and tools.
@@ -345,7 +347,7 @@ pub fn handleChatCompletions(
     defer request_policy.clearEffortNotice(stream);
     if (effort_cfg) |e| effort_notice = try request_policy.holdEffortNotice(allocator, stream, request_policy.effortModelName(lm), e);
     const thinking = request_policy.chatThinking(req, effort_cfg, config, &effort_snap);
-    var enable_thinking = thinking.enable;
+    var enable_thinking = if (stream.mongrel_kv != null) false else thinking.enable;
     if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, false)) return;
     // Reasoning budget (max tokens in <think> block, -1 = unlimited).
     const reasoning_budget: i32 = thinking.budget;

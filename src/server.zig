@@ -1083,9 +1083,10 @@ pub fn handleConnection(
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
 
     stream.ablation_key = if (parsed_head.x_ablation_key_multi) null else parsed_head.x_ablation_key;
-    if (adaptive.currentPtr().*) |rt| if (rt.config.profiles) |*p| {
-        stream.ablation_profiles = p;
-    };
+    if (adaptive.currentPtr().*) |rt| {
+        if (rt.config.profiles) |*p| stream.ablation_profiles = p;
+        if (rt.config.mongrel_kv) |*mk| stream.mongrel_kv_cfg = mk;
+    }
     if (parsed_head.x_session_key) |session| {
         if (session.len == 0 or parsed_head.x_session_key_multi) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
         std.crypto.hash.sha2.Sha256.hash(session, &stream.session_tag, .{});

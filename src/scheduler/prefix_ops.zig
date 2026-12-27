@@ -69,6 +69,7 @@ pub const PrefixSlot = struct {
     cache_key: u64 = 0,
     media_start: ?usize = null,
     has_tools: bool = false,
+    has_mongrel_kv: bool = false,
     restored_disk: *?kv_disk_cache.RestoredRows,
     restored_entry: *u64,
     restored_whole: *bool,
@@ -362,6 +363,7 @@ var write_through_span_declined_logged = std.atomic.Value(bool).init(false);
 /// The one gate for the write-through: SSD-first + a live writer + a disk tier + a new span
 /// worth at least one chunk.
 pub fn writeThroughArmed(slot: *const PrefixSlot, new_span: usize) bool {
+    if (slot.has_mongrel_kv) return false;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
     if (!hc.ssd_first) return false;
     const d = if (hc.disk) |*dd| dd else return false;
@@ -517,6 +519,7 @@ pub fn settleThoughtPoint(slot: *const PrefixSlot, gen: *Generator) void {
 /// that ran was a real forward — so the next request sharing this prefix
 /// skips exactly those chunks.
 pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod.HotPrefixCache, hooks: *const PrefixHooks) void {
+    if (slot.has_mongrel_kv) return;
     const salvage = slot.cancelled_salvage orelse return;
     if (slot.ssm_entries != null and salvage.checkpoints.len == 0) {
         log.debug("[hot-cache] cancelled prefill carried no stride checkpoints — a hybrid entry would restore as a miss; not committed\n", .{});
@@ -583,6 +586,7 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
 /// Called from the inference thread BEFORE `markFinished` broadcasts, or at cull/cleanup on cancelled paths.
 /// Skipped for pad-only generations, errored slots, and unreadable Metal error latches.
 pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
+    if (slot.has_mongrel_kv) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code.* != null) return;
     if (mlx.errorPending()) return;
@@ -726,6 +730,7 @@ const StubSlot = struct {
     cache_key: u64 = 0,
     media_start: ?usize = null,
     has_tools: bool = false,
+    has_mongrel_kv: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     restored_entry: u64 = 0,
     restored_whole: bool = false,

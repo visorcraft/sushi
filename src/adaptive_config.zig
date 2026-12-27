@@ -1,14 +1,34 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const ablation = @import("ablation.zig");
+const mongrelkv_host = @import("mongrelkv_host.zig");
 const transfer = @import("cache_transfer.zig");
 const log = @import("log.zig");
+
+pub const MAX_MONGREL_KV_DIRS: usize = 16;
 
 pub const Paths = struct {
     internal_key_file: ?[]const u8 = null,
     cache_transfer_key_file: ?[]const u8 = null,
     ablation_profiles_dir: ?[]const u8 = null,
     ablation_key_file: ?[]const u8 = null,
+    mongrel_kv_dirs: [MAX_MONGREL_KV_DIRS][]const u8 = undefined,
+    mongrel_kv_dir_count: usize = 0,
+    mongrel_kv_hmac_key_file: ?[]const u8 = null,
+    mongrel_kv_system_prompt_sha256: ?[]const u8 = null,
+    mongrel_kv_base_fingerprint: ?[]const u8 = null,
+    mongrel_kv_allow_inline: bool = false,
+
+    pub fn addMongrelKvDir(self: *Paths, dir: []const u8) bool {
+        if (self.mongrel_kv_dir_count >= MAX_MONGREL_KV_DIRS) return false;
+        self.mongrel_kv_dirs[self.mongrel_kv_dir_count] = dir;
+        self.mongrel_kv_dir_count += 1;
+        return true;
+    }
+
+    pub fn mongrelKvDirs(self: *const Paths) []const []const u8 {
+        return self.mongrel_kv_dirs[0..self.mongrel_kv_dir_count];
+    }
 };
 
 pub var paths: Paths = .{};
@@ -24,6 +44,7 @@ pub const Config = struct {
     internal: ?[32]u8 = null,
     transfer_key: ?transfer.TransferKey = null,
     profiles: ?ablation.Registry = null,
+    mongrel_kv: ?mongrelkv_host.LaunchConfig = null,
 
     pub fn load(a: std.mem.Allocator, io: std.Io, opts: Paths, serving: ?[]const u8) Config {
         var c: Config = .{};
@@ -52,11 +73,19 @@ pub const Config = struct {
             }
             if (c.profiles == null) log.warn("[ABLATION-OFF] profile directory or key unavailable\n", .{});
         }
+        c.mongrel_kv = mongrelkv_host.launch(a, .{
+            .dirs = opts.mongrelKvDirs(),
+            .hmac_key_file = opts.mongrel_kv_hmac_key_file,
+            .system_prompt_sha256 = opts.mongrel_kv_system_prompt_sha256,
+            .base_fingerprint = opts.mongrel_kv_base_fingerprint,
+            .allow_inline = opts.mongrel_kv_allow_inline,
+        });
         return c;
     }
 
     pub fn deinit(c: *Config) void {
         if (c.profiles) |*p| p.deinit();
+        if (c.mongrel_kv) |*mk| mk.deinit();
         c.* = .{};
     }
 };

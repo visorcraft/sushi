@@ -41,11 +41,39 @@ pub fn build(b: *std.Build) void {
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
+    const host_target = if (builtin.os.tag == .macos) target else b.graph.host;
+    const mongrelkv_c_dir = resolveMongrelKvCDir(b);
+    const mongrelkv_c_mod = addMongrelKvHeaderModule(b, mongrelkv_c_dir, host_target, optimize, strip);
+    const mongrelkv_obj = addMongrelKvObject(b, mongrelkv_c_dir, host_target, optimize, strip);
+
+    // Cross-platform MongrelKV conformance, security, RoPE, and request validation tests.
+    const mongrelkv_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/mongrelkv/conformance_test.zig"),
+        .target = host_target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mongrelkv_c", .module = mongrelkv_c_mod },
+        },
+    });
+    mongrelkv_test_mod.addObject(mongrelkv_obj);
+    const mongrelkv_tests = b.addTest(.{
+        .name = "mongrelkv-test",
+        .root_module = mongrelkv_test_mod,
+    });
+    const run_mongrelkv_tests = b.addRunArtifact(mongrelkv_tests);
+    run_mongrelkv_tests.has_side_effects = true;
+    const mongrelkv_test_step = b.step("mongrelkv-test", "Run cross-platform MongrelKV wire, RoPE, security, and API validation tests");
+    mongrelkv_test_step.dependOn(&run_mongrelkv_tests.step);
 
     if (target.result.os.tag == .macos) {
         // Zero MLX and pure Zig src/webp/: no MLX stage or Homebrew deps required.
     }
-    if (builtin.os.tag != .macos) return;
+    if (builtin.os.tag != .macos) {
+        _ = addLint(b, host_target, strip_opt);
+        return;
+    }
 
     // Version: SemVer, build.zig.zon's `.version` unless the release workflow
     // passes the tag's version (release.sh checks the two agree).
@@ -130,6 +158,7 @@ pub fn build(b: *std.Build) void {
         .webui_mod = webui_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_abi_mod,
+        .mongrelkv_c_mod = mongrelkv_c_mod,
         .device_mod = device_mod,
         .trellis_spec_mod = trellis_spec_mod,
         .mxfp8_mod = mxfp8_mod,
@@ -161,6 +190,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "webui_generated", .module = webui_mod },
         .{ .name = "stb", .module = stb_mod },
         .{ .name = "webp", .module = webp_abi_mod },
+        .{ .name = "mongrelkv_c", .module = mongrelkv_c_mod },
         .{ .name = "sushi_device", .module = device_mod },
         .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
         .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
@@ -252,7 +282,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = link_imports,
         });
-        attachEngineDeps(b, link_mod, webp_obj, native_shims, target, macos_sdk_frameworks);
+        attachEngineDeps(b, link_mod, webp_obj, mongrelkv_obj, native_shims, target, macos_sdk_frameworks);
         const su = shared_units.?;
         // Longest-pole-first (LPT) unit registration driven by `build/units.zig`.
         inline for (units_manifest.units) |u| {
@@ -276,7 +306,7 @@ pub fn build(b: *std.Build) void {
             .imports = serve_imports,
         });
         m.addImport("module_root", m);
-        attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
+        attachEngineDeps(b, m, webp_obj, mongrelkv_obj, native_shims, target, macos_sdk_frameworks);
         _ = if (shared_units != null)
             addTrellisClientModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip)
         else
@@ -360,7 +390,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = dylib_imports,
             });
-            attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
+            attachEngineDeps(b, m, webp_obj, mongrelkv_obj, native_shims, target, macos_sdk_frameworks);
             inline for (units_manifest.units) |u| {
                 if (comptime u.in_engine_dylib) {
                     if (comptime u.kind == .metallib_resolve) {
@@ -376,7 +406,7 @@ pub fn build(b: *std.Build) void {
         } else blk: {
             const m = b.createModule(.{ .root_source_file = b.path("src/engine_dylib_mono.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
             m.addImport("module_root", m);
-            attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
+            attachEngineDeps(b, m, webp_obj, mongrelkv_obj, native_shims, target, macos_sdk_frameworks);
             _ = addTrellisModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip);
             break :blk m;
         };
@@ -454,6 +484,8 @@ pub fn build(b: *std.Build) void {
         .stb_mod = stb_mod,
         .webp_mod = webp_abi_mod,
         .webp_obj = webp_obj,
+        .mongrelkv_c_mod = mongrelkv_c_mod,
+        .mongrelkv_obj = mongrelkv_obj,
         .native_shims = native_shims,
         .device_mod = device_mod,
         .trellis_spec_mod = trellis_spec_mod,
@@ -623,12 +655,14 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "build_options", .module = bucket_opts_mod },
                 .{ .name = "engine_digest", .module = host_engine_digest_mod },
+                .{ .name = "mongrelkv_c", .module = mongrelkv_c_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
                 .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
             },
         });
         host_mod.addImport("module_root", host_mod);
+        host_mod.addObject(mongrelkv_obj);
         if (bucket.needs_version) host_mod.addImport("version_options", version_options_mod);
         if (bucket.needs_webui) host_mod.addImport("webui_generated", webui_mod);
         if (bucket.needs_engine_deps) {
@@ -1085,6 +1119,7 @@ pub fn build(b: *std.Build) void {
         .folders = folders,
         .build_bento = bento_has_folders,
         .macos_sdk = macos_sdk,
+        .mongrelkv_c_dir = mongrelkv_c_dir,
         .reuse_units = if (units and optimize == .debug and !strip and archs.len == 0) shared_units else null,
         .reuse_metallib_resolve = if (units and optimize == .debug and !strip and archs.len == 0) metallib_resolve_obj else null,
     });
@@ -1171,6 +1206,7 @@ const SharedUnitsCfg = struct {
     webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
+    mongrelkv_c_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
     trellis_spec_mod: *std.Build.Module,
     mxfp8_mod: *std.Build.Module,
@@ -1209,6 +1245,7 @@ fn addArchUnit(
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
             .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
@@ -1304,6 +1341,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1320,6 +1358,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1336,6 +1375,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1352,6 +1392,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
@@ -1366,6 +1407,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1383,6 +1425,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "webui_generated", .module = cfg.webui_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1399,6 +1442,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1415,6 +1459,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1431,6 +1476,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1811,6 +1857,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1827,6 +1874,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1843,6 +1891,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1859,6 +1908,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1875,6 +1925,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1891,6 +1942,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
@@ -1905,6 +1957,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -1922,6 +1975,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "webui_generated", .module = cfg.webui_mod },
+            .{ .name = "mongrelkv_c", .module = cfg.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
@@ -2289,6 +2343,7 @@ const UnitCheckCfg = struct {
     folders: []const []const u8,
     build_bento: bool,
     macos_sdk: ?[]const u8,
+    mongrelkv_c_dir: std.Build.LazyPath,
     reuse_units: ?SharedUnits,
     reuse_metallib_resolve: ?*std.Build.Step.Compile,
 };
@@ -2320,6 +2375,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_strip = false;
         const dbg_stb = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), cfg.target, dbg_opt, dbg_strip);
         const dbg_webp = addWebpAbiModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mongrelkv_c = addMongrelKvHeaderModule(b, cfg.mongrelkv_c_dir, cfg.target, dbg_opt, dbg_strip);
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_trellis_spec = addTrellisSpecModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_mxfp8 = addMxfp8Module(b, cfg.target, dbg_opt, dbg_strip);
@@ -2336,6 +2392,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .webui_mod = dbg_webui,
             .stb_mod = dbg_stb,
             .webp_mod = dbg_webp,
+            .mongrelkv_c_mod = dbg_mongrelkv_c,
             .device_mod = dbg_device,
             .trellis_spec_mod = dbg_trellis_spec,
             .mxfp8_mod = dbg_mxfp8,
@@ -2390,6 +2447,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_strip = false;
         const dbg_stb = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), cfg.target, dbg_opt, dbg_strip);
         const dbg_webp = addWebpAbiModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mongrelkv_c = addMongrelKvHeaderModule(b, cfg.mongrelkv_c_dir, cfg.target, dbg_opt, dbg_strip);
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_trellis_spec = addTrellisSpecModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_mxfp8 = addMxfp8Module(b, cfg.target, dbg_opt, dbg_strip);
@@ -2405,6 +2463,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .webui_mod = dbg_webui,
             .stb_mod = dbg_stb,
             .webp_mod = dbg_webp,
+            .mongrelkv_c_mod = dbg_mongrelkv_c,
             .device_mod = dbg_device,
             .trellis_spec_mod = dbg_trellis_spec,
             .mxfp8_mod = dbg_mxfp8,
@@ -2603,6 +2662,7 @@ fn attachEngineDeps(
     b: *std.Build,
     mod: *std.Build.Module,
     webp_obj: *std.Build.Step.Compile,
+    mongrelkv_obj: *std.Build.Step.Compile,
     native_shims: NativeShims,
     target: std.Build.ResolvedTarget,
     macos_sdk_frameworks: ?[]const u8,
@@ -2613,6 +2673,7 @@ fn attachEngineDeps(
     linkVideoFrames(mod);
     linkImageIO(mod, target);
     mod.addObject(webp_obj);
+    mod.addObject(mongrelkv_obj);
     linkApple(mod, macos_sdk_frameworks);
     attachTpShim(mod, native_shims.tp);
 }
@@ -2632,6 +2693,8 @@ const TestEnv = struct {
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
     webp_obj: *std.Build.Step.Compile,
+    mongrelkv_c_mod: *std.Build.Module,
+    mongrelkv_obj: *std.Build.Step.Compile,
     native_shims: NativeShims,
     device_mod: *std.Build.Module,
     trellis_spec_mod: *std.Build.Module,
@@ -2794,6 +2857,7 @@ fn makeTestModule(
             .{ .name = "engine_digest", .module = env.engine_digest_mod },
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
+            .{ .name = "mongrelkv_c", .module = env.mongrelkv_c_mod },
             .{ .name = "sushi_device", .module = env.device_mod },
             .{ .name = "sushi_trellis_spec", .module = env.trellis_spec_mod },
             .{ .name = "sushi_mxfp8", .module = env.mxfp8_mod },
@@ -2802,7 +2866,7 @@ fn makeTestModule(
     m.addImport("module_root", m);
     if (needs_version) m.addImport("version_options", env.version_options_mod);
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
-    attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
+    attachEngineDeps(b, m, env.webp_obj, env.mongrelkv_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
     const trellis = if (env.test_shared_units != null and !local.trellis)
         addTrellisClientModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip)
     else
@@ -2851,6 +2915,53 @@ fn makeTestModule(
         break :blk bm;
     } else null;
     return .{ .root = m, .trellis = trellis, .bento = bento };
+}
+
+fn resolveMongrelKvCDir(b: *std.Build) std.Build.LazyPath {
+    if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h (default: $MONGRELKV_C_DIR or ../mongrelkv/c)")) |opt| {
+        return .{ .cwd_relative = opt };
+    }
+    if (b.graph.environ_map.get("MONGRELKV_C_DIR")) |val| {
+        if (val.len > 0) return .{ .cwd_relative = b.dupe(val) };
+    }
+    return b.path("../mongrelkv/c");
+}
+
+fn addMongrelKvHeaderModule(
+    b: *std.Build,
+    mongrelkv_c_dir: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) *std.Build.Module {
+    const header = mongrelkv_c_dir.path(b, "mongrelkv.h");
+    return addCHeaderModule(b, header, mongrelkv_c_dir, target, optimize, strip);
+}
+
+fn addMongrelKvObject(
+    b: *std.Build,
+    mongrelkv_c_dir: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) *std.Build.Step.Compile {
+    const c_opt: []const u8 = if (optimize == .fast) "-O3" else "-O2";
+    const unit_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .link_libc = true,
+    });
+    unit_mod.addIncludePath(mongrelkv_c_dir);
+    unit_mod.addCSourceFile(.{
+        .file = b.path("lib/mongrelkv_impl.c"),
+        .flags = &.{ "-std=c11", c_opt, "-fvisibility=hidden", "-Wall", "-Wextra" },
+    });
+    return b.addObject(.{
+        .name = "mongrelkv_c_impl",
+        .root_module = unit_mod,
+    });
 }
 
 fn addCHeaderModule(

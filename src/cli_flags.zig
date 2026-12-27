@@ -466,6 +466,26 @@ pub fn tryParseLaunchArgs(
                     i += 1;
                     @import("adaptive_config.zig").paths.ablation_key_file = args[i];
                 },
+                .enable_mongrel_kv_dir => {
+                    i += 1;
+                    if (!@import("adaptive_config.zig").paths.addMongrelKvDir(args[i])) {
+                        diag.set(.invalid_value, "--enable-mongrel-kv-dir accepts at most 16 directories");
+                        return .{ .refused = diag };
+                    }
+                },
+                .mongrel_kv_hmac_key_file => {
+                    i += 1;
+                    @import("adaptive_config.zig").paths.mongrel_kv_hmac_key_file = args[i];
+                },
+                .mongrel_kv_system_prompt_sha256 => {
+                    i += 1;
+                    @import("adaptive_config.zig").paths.mongrel_kv_system_prompt_sha256 = args[i];
+                },
+                .mongrel_kv_base_fingerprint => {
+                    i += 1;
+                    @import("adaptive_config.zig").paths.mongrel_kv_base_fingerprint = args[i];
+                },
+                .enable_mongrel_kv_inline => @import("adaptive_config.zig").paths.mongrel_kv_allow_inline = true,
                 .adaptive_tp => runtime_state.shared().adaptive_tp = true,
                 .api_key_strict => server_state.shared().g_api_key_strict = true,
                 .api_key_env => {
@@ -1610,6 +1630,17 @@ test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, an
         "/tmp/ap",
         "--ablation-key-file",
         "/tmp/ak",
+        "--enable-mongrel-kv-dir",
+        "/tmp/mk1",
+        "--enable-mongrel-kv-dir",
+        "/tmp/mk2",
+        "--mongrel-kv-hmac-key-file",
+        "/tmp/mk.key",
+        "--mongrel-kv-system-prompt-sha256",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "--mongrel-kv-base-fingerprint",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "--enable-mongrel-kv-inline",
         "--mcp-legacy-tools",
         "--max-resident-mem",
         "1GB",
@@ -1623,6 +1654,11 @@ test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, an
             try std.testing.expectEqualStrings("/tmp/ck", adaptive_config.paths.cache_transfer_key_file.?);
             try std.testing.expectEqualStrings("/tmp/ap", adaptive_config.paths.ablation_profiles_dir.?);
             try std.testing.expectEqualStrings("/tmp/ak", adaptive_config.paths.ablation_key_file.?);
+            try std.testing.expectEqual(@as(usize, 2), adaptive_config.paths.mongrelKvDirs().len);
+            try std.testing.expectEqualStrings("/tmp/mk1", adaptive_config.paths.mongrelKvDirs()[0]);
+            try std.testing.expectEqualStrings("/tmp/mk2", adaptive_config.paths.mongrelKvDirs()[1]);
+            try std.testing.expectEqualStrings("/tmp/mk.key", adaptive_config.paths.mongrel_kv_hmac_key_file.?);
+            try std.testing.expect(adaptive_config.paths.mongrel_kv_allow_inline);
         },
         else => return error.TestUnexpectedResult,
     }
