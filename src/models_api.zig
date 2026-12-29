@@ -1868,7 +1868,11 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     var fast_cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
     const fast_model_json = try fast_model.fastModelPropsJson(allocator, resolvePropsFastModel(stream.io, lm.id, &fast_cfg_buf));
     defer allocator.free(fast_model_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, fast_model_json, revision_json });
+    const mongrel_kv_json: []const u8 = if (stream.mongrel_kv_cfg != null and !config.loop.active and @import("arch/meta.zig").mongrelkvKindOfModelType(config.model_type) == .hybrid_mhsp)
+        ",\"supports_mongrel_kv_v2\":true,\"mongrel_kv_formats\":[\"mhsp\"]"
+    else
+        "";
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, fast_model_json, mongrel_kv_json, revision_json });
     defer allocator.free(extra_json);
 
     const body = try renderPropsBody(allocator, config, request_policy.servedModelId(lm, config), ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
