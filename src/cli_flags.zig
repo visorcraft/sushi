@@ -27,6 +27,7 @@ const cli_mod = @import("cli_parse.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
+const lora_spec = @import("lora_spec.zig");
 const wired_pin = @import("wired_pin.zig");
 const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
@@ -173,6 +174,7 @@ pub const LaunchArgs = struct {
     ssd_budget_bytes: u64 = 0,
     ssd_budget_given: bool = false,
     loop: loop_spec.LoopSpec = .{},
+    lora: lora_spec.LoraSpec = .{},
     ban_script_flag: ?script_ban.Script = null,
     kv_offload_flag: ?kv_offload_types.Mode = null,
     kv_offload_dir_flag: ?[]const u8 = null,
@@ -502,14 +504,18 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_mtp => out.mtp_override.apply(false),
                 .mtp => out.mtp_override.apply(true),
-                .mtp_min_depth, .mtp_max_depth => {
-                    const is_min = flag == .mtp_min_depth;
+                .mtp_min_depth, .mtp_max_depth, .mtp_lookup_max_depth => {
                     i += 1;
                     const text = args[i];
                     const n = depth_bounds.parseDepth(text, mtp_mod.MAX_DEPTH) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "{s}: expected an integer in 1..{d}; got '{s}'", .{ arg, mtp_mod.MAX_DEPTH, text }) };
                     };
-                    if (is_min) depth_bounds.shared().active.min = n else depth_bounds.shared().active.max = n;
+                    switch (flag) {
+                        .mtp_min_depth => depth_bounds.shared().active.min = n,
+                        .mtp_max_depth => depth_bounds.shared().active.max = n,
+                        .mtp_lookup_max_depth => depth_bounds.shared().active.lookup_max = n,
+                        else => unreachable,
+                    }
                 },
                 .max_mtp_ctx => {
                     i += 1;
@@ -734,6 +740,12 @@ pub fn tryParseLaunchArgs(
                         },
                     }
                 },
+                .lora => {
+                    i += 1;
+                    out.lora.dir = lora_spec.parseDir(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--lora: expected a LoRA adapter directory; got '{s}'", .{args[i]}) };
+                    };
+                },
                 .ban_script => {
                     i += 1;
                     out.ban_script_flag = script_ban.Script.parse(args[i]) orelse {
@@ -854,6 +866,12 @@ pub fn tryValidateAndFinalize(
     if (apiKeyStrictRefusal(server_state.shared().g_api_key_strict, server_state.shared().g_api_key orelse server_state.shared().g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
+    if (lora_spec.comboRefusal(parsed.lora, parsed.loop)) |why| {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
+    }
+    if (parsed.lora.isRequested() and !ctx.has_run_model_dir and parsed.model_dir.len == 0) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--lora requires --model <path> or sushi run <model>", .{}) };
+    }
     const mtp_flag = parsed.mtp_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp and --no-mtp conflict; pass one", .{}) };
     };
@@ -927,6 +945,7 @@ pub fn tryValidateAndFinalize(
     }
 
     runtime_state.shared().loop_flag = parsed.loop;
+    runtime_state.shared().lora_flag = parsed.lora;
     server_state.shared().mcp_root = parsed.mcp_root;
     server_state.shared().mcp_root_flag = parsed.mcp_root;
     server_state.shared().mcp_root_locked = parsed.mcp_root != null;
@@ -958,12 +977,14 @@ pub fn tryValidateAndFinalize(
         .top_p_flag = parsed.top_p_flag,
         .top_k_flag = parsed.top_k_flag,
         .loop = parsed.loop,
+        .lora = parsed.lora,
         .ban_script = parsed.ban_script_flag,
         .kv_offload = parsed.kv_offload_flag,
         .kv_offload_dir = parsed.kv_offload_dir_flag,
     });
-    depth_bounds.validate(depth_bounds.shared().active) catch {
-        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.max }) };
+    depth_bounds.validate(depth_bounds.shared().active) catch |err| switch (err) {
+        error.MinAboveMax => return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.max }) },
+        error.MinAboveLookupMax => return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-lookup-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.lookup_max }) },
     };
     var margin_buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
     if (bills_machine.wiredMarginRefusal(&margin_buf, bills_machine.ceilingNow())) |why| {
@@ -1028,6 +1049,7 @@ pub fn pinLaunchFlags(given: struct {
     top_p_flag: ?f32 = null,
     top_k_flag: ?u32 = null,
     loop: loop_spec.LoopSpec = .{},
+    lora: @import("lora_spec.zig").LoraSpec = .{},
     ban_script: ?script_ban.Script = null,
     kv_offload: ?kv_offload_types.Mode = null,
     kv_offload_dir: ?[]const u8 = null,
@@ -1107,7 +1129,9 @@ pub fn pinLaunchFlags(given: struct {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
     }
-    if (given.loop.no_loop) {
+    if (given.lora.isRequested()) {
+        locks.modelMut("loop").pin("--lora", .{});
+    } else if (given.loop.no_loop) {
         locks.modelMut("loop").pin("{s}", .{if (given.loop.loop_flag_given) "--loop off" else "--no-loop"});
     } else if (given.loop.enabled) {
         if (given.loop.dir) |d| {
@@ -1460,6 +1484,7 @@ test "launch flags: in-process parser refuses missing values (including key-file
         "--prefill-chunk-max",
         "--loop-depth",
         "--mtp-min-depth",
+        "--mtp-lookup-max-depth",
     };
     for (missing_flags) |flag| {
         try std.testing.expect(takesValue(flag));
@@ -1679,6 +1704,62 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
     }
 
     const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+
+    // --mtp-lookup-max-depth parses into the lookup-only cap without touching MTP bounds and validates against --mtp-min-depth.
+    {
+        const saved_bounds = depth_bounds.shared().active;
+        const saved_lookup_disabled = generate_mod.shared().mtp_lookup_disabled;
+        defer {
+            depth_bounds.shared().active = saved_bounds;
+            generate_mod.shared().mtp_lookup_disabled = saved_lookup_disabled;
+        }
+        depth_bounds.shared().active = .{};
+        var parsed = switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7" }, 1)) {
+            .ok => |p| p,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(u32, 2), depth_bounds.shared().active.max);
+        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
+        try std.testing.expectEqual(@as(u32, 1), depth_bounds.shared().active.min);
+        switch (tryValidateAndFinalize(a, io, &parsed, base_ctx)) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
+        for ([_][]const u8{ "0", "9", "-1", "abc" }) |bad| {
+            switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-lookup-max-depth", bad }, 1)) {
+                .refused => |d| try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, d.kind),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        // --mtp-min-depth above --mtp-lookup-max-depth is refused at validation.
+        for ([_][]const []const u8{
+            &.{ "sushi", "--mtp-min-depth", "4", "--mtp-lookup-max-depth", "2" },
+            &.{ "sushi", "--mtp-min-depth", "4", "--mtp-max-depth", "6", "--mtp-lookup-max-depth", "2" },
+        }) |argv| {
+            depth_bounds.shared().active = .{};
+            var bad_p = switch (tryParseLaunchArgs(a, io, argv, 1)) {
+                .ok => |p| p,
+                else => return error.TestUnexpectedResult,
+            };
+            switch (tryValidateAndFinalize(a, io, &bad_p, base_ctx)) {
+                .refused => |d| try std.testing.expect(std.mem.indexOf(u8, d.message(), "--mtp-min-depth 4 is above --mtp-lookup-max-depth 2") != null),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        // Pinned neural depth with wider lookup cap and A/B --no-mtp-lookup override both validate cleanly.
+        depth_bounds.shared().active = .{};
+        generate_mod.shared().mtp_lookup_disabled = false;
+        var pinned_p = switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-min-depth", "2", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7", "--no-mtp-lookup" }, 1)) {
+            .ok => |p| p,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(?u32, 2), depth_bounds.shared().active.pinned());
+        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
+        switch (tryValidateAndFinalize(a, io, &pinned_p, base_ctx)) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
 
     // --mtp / --no-mtp conflicts in both orders.
     for ([_][]const []const u8{

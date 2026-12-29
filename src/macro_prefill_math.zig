@@ -221,6 +221,17 @@ test "macro_prefill_math: partitionChunks handles exact, partial, interior point
     try expectError(error.InvalidChunkSpec, partitionChunks(100, 0, 0, 0, 4, &buf));
     try expectError(error.TooManyChunks, partitionChunks(10000, 2048, 0, 0, 4, &buf));
     try expectError(error.BufferTooSmall, partitionChunks(4096, 2048, 0, 0, 4, buf[0..1]));
+
+    // Narrowed sub-chunks (`sub = 1024 < base_step = 4096`) up to K = 16 with aligned checkpoint grid:
+    // fires interior points only on exact `cp_grid` multiples and rejects K = 17.
+    var buf16: [16]ChunkSpan = undefined;
+    const narrow16 = try partitionChunks(16384, 1024, 4096, 8192, 16, &buf16);
+    try testing.expectEqual(@as(usize, 16), narrow16.len);
+    for (narrow16, 0..) |sp, k| {
+        const expect_pt = (k == 3 or k == 11); // absEnd = 8192 and 16384 (final 20480 is not on 8192 grid)
+        try testing.expectEqual(expect_pt, sp.is_point);
+    }
+    try expectError(error.TooManyChunks, partitionChunks(16385, 1024, 0, 4096, 16, &buf16));
 }
 
 test "macro_prefill_math: minTailRows, clampMacroTail, and shouldCaptureInterior" {
@@ -232,6 +243,11 @@ test "macro_prefill_math: minTailRows, clampMacroTail, and shouldCaptureInterior
     try testing.expectEqual(@as(usize, 4096), clampMacroTail(0, 4096 + 16, 2048, 128));
     try testing.expectEqual(@as(usize, 4096), clampMacroTail(0, 4096 + 128, 2048, 128));
     try testing.expectEqual(@as(usize, 4096 + 129), clampMacroTail(0, 4096 + 129, 2048, 128));
+    // Windowless floor (`minTailRows(0, 16) == 16`): keeps 17..1024 tails in the group, still clamps <= 16.
+    try testing.expectEqual(@as(usize, 6144), clampMacroTail(0, 6144 + 16, 2048, 16));
+    try testing.expectEqual(@as(usize, 6144 + 17), clampMacroTail(0, 6144 + 17, 2048, 16));
+    try testing.expectEqual(@as(usize, 6660), clampMacroTail(0, 6660, 2048, 16));
+    try testing.expectEqual(@as(usize, 7168), clampMacroTail(0, 7168, 2048, 16));
     // Non-macro span (<= base_step) is never clamped.
     try testing.expectEqual(@as(usize, 100), clampMacroTail(0, 100, 2048, 128));
     try testing.expectEqual(@as(usize, 2048), clampMacroTail(0, 2048, 2048, 128));

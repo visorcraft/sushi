@@ -67,6 +67,22 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
+/// Guaranteed lower bound on the next prefill chunk's row count (`ctx.ahead_min_rows`) for CED
+/// architectures (`tailUnread`): bounded by both any per-chunk adaptive-width floor and any
+/// interleave cap floor (`InitOptions.interleave_cap_floor`).
+pub fn aheadMinRows(
+    skip_unread_tails: bool,
+    end: usize,
+    loop_end: usize,
+    ahead_end: usize,
+    width_floor: usize,
+    interleave_cap_floor: usize,
+) usize {
+    if (!skip_unread_tails or end >= loop_end) return 0;
+    const eff_floor = if (interleave_cap_floor > 0) @min(width_floor, interleave_cap_floor) else width_floor;
+    return @min(ahead_end - end, eff_floor);
+}
+
 /// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
 pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
@@ -859,7 +875,17 @@ pub const PrefillJob = struct {
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         const macro_captures = arch_cooler.macroPrefillCaptures(xfm);
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
+        const step_chunk = if (groupedPrefillAllowed(
+            options.grouped_prefill,
+            pack_end != null,
+            cap,
+            self.has_vision,
+            self.vision_chunked,
+            self.mtp_active,
+            macro_captures,
+            self.mtp_start_pos,
+            self.pos,
+        ))
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
@@ -876,33 +902,48 @@ pub const PrefillJob = struct {
         );
         var end = if (pack_end) |pe| pe else if (spans_points) @min(self.pos + step_chunk, self.loop_end) else if (self.arch_request) |req|
             prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                macroChunkEnd(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, base_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
-            prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+            macroChunkEnd(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, base_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
-            const min_tail = macro_math.minTailRows(
-                if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0,
-                exl3.kernels.DECODE_ROWS_MAX,
-            );
+            const min_tail = macro_math.minTailRows(arch_cooler.macroPrefillWindow(xfm), exl3.kernels.DECODE_ROWS_MAX);
             end = macro_math.clampMacroTail(self.pos, end, base_step, min_tail);
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
-        // The next chunk's token ids are also what PLE prefill warming reads ahead of this chunk's eval.
+        // The next chunk's token ids are also what PLE/Engram prefill warming reads ahead of this chunk's eval.
+        // When the next group also spans checkpoint boundaries, compute the same spanned + tail-clamped end
+        // so cross-group layer-major Engram prefetch matches the next macro group's exact length.
         const ahead_step = if (use_macro_host) step_chunk else base_step;
         const ahead_end = if (end < self.loop_end)
-            prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+            nextMacroAheadEnd(
+                xfm.config.static_prefill_chunk != 0,
+                use_macro_host,
+                macro_captures,
+                end,
+                self.loop_end,
+                ahead_step,
+                base_step,
+                self.arch_request != null,
+                self.want_ssm_cp,
+                self.ssm_cp_stride,
+                self.cp_grid,
+                self.ssm_cp_offset,
+                self.width_is_adaptive,
+                arch_cooler.macroPrefillWindow(xfm),
+                exl3.kernels.DECODE_ROWS_MAX,
+            )
         else
             self.prompt_ids.len;
         ctx.ahead_ids = self.ids_i32[end..ahead_end];
-        ctx.ple_ahead_warmed = false;
-        defer ctx.ple_ahead_warmed = false;
+        ctx.ahead_ids_warmed = false;
+        defer ctx.ahead_ids_warmed = false;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
             ctx.prefill_rest = self.prompt_ids.len - end;
-            // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
+            // A narrower width can follow the owner's step-down or an adaptive interleave cap at this boundary.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
-            ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
+            ctx.ahead_min_rows = aheadMinRows(options.skip_unread_tails, end, self.loop_end, ahead_end, floor, options.interleave_cap_floor);
             ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
         }
         defer ctx.ahead_ids = &.{};
@@ -938,6 +979,7 @@ pub const PrefillJob = struct {
             .want_hidden = chunk_mtp,
             .point_grid = if (self.want_ssm_cp) self.cp_grid else 0,
             .base = self.pos + self.ssm_cp_offset,
+            .to_ssd = options.write_through_hook != null,
         };
         defer macro.deinit();
         ctx.macro_capture = if (use_macro_host and macro_captures) &macro else null;
@@ -1929,6 +1971,22 @@ test "prefill_job: stepChunkWidth drops to interleave_chunk beside decoders and 
     try testing.expectEqualSlices(usize, &.{ 8192, 2048, 2048, 8192, 8192 }, &widths);
 }
 
+test "prefill_job: aheadMinRows clamps by interleave_cap_floor to protect CED tailUnread" {
+    const max_u = std.math.maxInt(usize);
+    // Disabled or at/past loop_end -> 0.
+    try testing.expectEqual(@as(usize, 0), aheadMinRows(false, 2048, 8192, 4096, max_u, 128));
+    try testing.expectEqual(@as(usize, 0), aheadMinRows(true, 8192, 8192, 8193, max_u, 128));
+    // Default interleave (floor=0 or 2048): preserves full next chunk width > 128 (CED extendState stays active).
+    try testing.expectEqual(@as(usize, 2048), aheadMinRows(true, 2048, 8192, 4096, max_u, 0));
+    try testing.expectEqual(@as(usize, 2048), aheadMinRows(true, 2048, 8192, 6144, max_u, 2048));
+    // Adaptive interleave floor=128: clamps ahead_min_rows to 128 so DSv4.1 window=128 never skips decoder rings
+    // before a subsequent 128-row adaptive chunk.
+    try testing.expectEqual(@as(usize, 128), aheadMinRows(true, 2048, 8192, 4096, max_u, 128));
+    try testing.expectEqual(@as(usize, 128), aheadMinRows(true, 2048, 8192, 4096, 512, 128));
+    // Remaining chunk narrower than floor still wins.
+    try testing.expectEqual(@as(usize, 64), aheadMinRows(true, 8128, 8192, 8192, max_u, 128));
+}
+
 test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keeps vision splice chunked" {
     const loop_end: usize = 20_000; // exceeds 16384 Cooler ids_rows limit
 
@@ -1968,6 +2026,42 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(text_vc.adapt_chunked);
 }
 
+/// Whether `forwardChunk` may ask the architecture to widen `base_step` into a grouped macro prefill step.
+fn groupedPrefillAllowed(
+    grouped_prefill: bool,
+    has_pack_end: bool,
+    cap: usize,
+    has_vision: bool,
+    vision_chunked: bool,
+    mtp_active: bool,
+    macro_captures: bool,
+    mtp_start_pos: usize,
+    pos: usize,
+) bool {
+    return grouped_prefill and !has_pack_end and cap == 0 and (!has_vision or vision_chunked) and (!mtp_active or (macro_captures and mtp_start_pos <= pos));
+}
+
+test "prefill_job: grouped_prefill defaults on for served requests and disables macro widening when false" {
+    const default_opts: Generator.InitOptions = .{};
+    try testing.expect(default_opts.grouped_prefill);
+
+    // Served text / chunked-vision / capturing-MTP requests allow grouped macro prefill.
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, false, false, false, false, 0, 0));
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, true, true, false, false, 0, 0));
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, false, false, true, true, 128, 128));
+
+    // Bill-checked warm requests (`grouped_prefill = false`) always stay on plain chunks.
+    try testing.expect(!groupedPrefillAllowed(false, false, 0, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(false, false, 0, false, false, true, true, 0, 0));
+
+    // Existing guards still decline grouped macro prefill cleanly.
+    try testing.expect(!groupedPrefillAllowed(true, true, 0, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 1024, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, true, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, false, false, true, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, false, false, true, true, 128, 64));
+}
+
 /// Whether a capturing macro prefill group may run past interior checkpoint boundaries (capturing them itself).
 fn macroSpansPoints(
     macro_captures: bool,
@@ -1980,6 +2074,75 @@ fn macroSpansPoints(
     abs_pos: usize,
 ) bool {
     return macro_math.macroSpansPoints(macro_captures, step_chunk, base_step, has_arch_request, want_ssm_cp, ssm_cp_stride, cp_grid, abs_pos);
+}
+
+/// Like `prefill_plan.chunkEndFor`, but never tail-merges an off-ledger macro step (`step_chunk > base_step`)
+/// past `pos + step_chunk`: with a windowless macro arch (`min_tail = 16`), a merged `17..511`-row tail would
+/// survive `clampMacroTail` and overflow the headroom-priced `step_chunk` / `MAX_CHUNKS`.
+fn macroChunkEnd(
+    static_prefill: bool,
+    pos: usize,
+    loop_end: usize,
+    step_chunk: usize,
+    base_step: usize,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    ssm_cp_offset: usize,
+    width_is_adaptive: bool,
+) usize {
+    return prefill_plan.chunkEndFor(static_prefill or step_chunk > base_step, pos, loop_end, step_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive);
+}
+
+fn nextMacroAheadEnd(
+    static_prefill: bool,
+    use_macro_host: bool,
+    macro_captures: bool,
+    end: usize,
+    loop_end: usize,
+    ahead_step: usize,
+    base_step: usize,
+    has_arch_request: bool,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    cp_grid: usize,
+    ssm_cp_offset: usize,
+    width_is_adaptive: bool,
+    sliding_window: usize,
+    decode_rows_max: usize,
+) usize {
+    if (use_macro_host and macroSpansPoints(macro_captures, ahead_step, base_step, has_arch_request, want_ssm_cp, ssm_cp_stride, cp_grid, end + ssm_cp_offset)) {
+        var next_end = @min(end + ahead_step, loop_end);
+        if (next_end - end > base_step) {
+            next_end = macro_math.clampMacroTail(end, next_end, base_step, macro_math.minTailRows(sliding_window, decode_rows_max));
+        }
+        return next_end;
+    }
+    return macroChunkEnd(static_prefill, end, loop_end, ahead_step, base_step, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive);
+}
+
+test "prefill_job: macroChunkEnd never tail-merges an off-ledger macro step past step_chunk" {
+    // Off-ledger (`static_prefill = false`) macro step (`step_chunk = 8192 > base_step = 2048`)
+    // at off-grid offset (`ssm_cp_offset = 1000`, `ssm_cp_stride = 32768`): must NOT absorb 300-row tail past 8192.
+    try testing.expectEqual(@as(usize, 8192), macroChunkEnd(false, 0, 8192 + 300, 8192, 2048, true, 32768, 1000, false));
+    try testing.expectEqual(@as(usize, 4096), macroChunkEnd(false, 0, 4096 + 300, 4096, 2048, false, 0, 0, false));
+    // Non-macro off-ledger step (`step_chunk == base_step`) still merges a short tail normally.
+    try testing.expectEqual(@as(usize, 2048 + 300), macroChunkEnd(false, 0, 2048 + 300, 2048, 2048, false, 0, 0, false));
+    // Matching nextMacroAheadEnd when `macroSpansPoints == false` (off-grid restore) stays capped at `end + ahead_step`.
+    try testing.expectEqual(@as(usize, 16384), nextMacroAheadEnd(false, true, true, 8192, 16384 + 300, 8192, 2048, true, true, 32768, 32768, 1000, false, 0, 16));
+}
+
+test "prefill_job: nextMacroAheadEnd matches next spanned macro group across checkpoint grid" {
+    // Hy4.1-Flash 32K+ prefill: base_step=4096, step_chunk=16384, ssm_cp_stride=4096, cp_grid=8192.
+    // Next macro group starting at 16384 spans to 32768 (not clamped to checkpoint boundary 20480!).
+    try testing.expectEqual(@as(usize, 32768), nextMacroAheadEnd(true, true, true, 16384, 40000, 16384, 4096, false, true, 4096, 8192, 0, false, 512, 16));
+    // Trailing tiny tail <= min_tail (512) clamps to exact multiple of base_step (16384 + 8192 = 24576).
+    try testing.expectEqual(@as(usize, 24576), nextMacroAheadEnd(true, true, true, 16384, 24576 + 200, 16384, 4096, false, true, 4096, 8192, 0, false, 512, 16));
+    // Windowless macro arch (Mistral 5: macroPrefillWindow == 0, min_tail = 16): keeps tails > 16, clamps <= 16.
+    try testing.expectEqual(@as(usize, 20480), nextMacroAheadEnd(false, true, true, 16384, 20480 + 16, 16384, 4096, true, true, 4096, 4096, 0, false, 0, 16));
+    try testing.expectEqual(@as(usize, 20480 + 17), nextMacroAheadEnd(false, true, true, 16384, 20480 + 17, 16384, 4096, true, true, 4096, 4096, 0, false, 0, 16));
+    try testing.expectEqual(@as(usize, 20480 + 516), nextMacroAheadEnd(false, true, true, 16384, 20480 + 516, 16384, 4096, true, true, 4096, 4096, 0, false, 0, 16));
+    // Non-macro chunk still clamps to ssm_cp_stride via chunkEndFor.
+    try testing.expectEqual(@as(usize, 20480), nextMacroAheadEnd(true, false, true, 16384, 40000, 4096, 4096, false, true, 4096, 8192, 0, false, 512, 16));
 }
 
 test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and macro_captures" {

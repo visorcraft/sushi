@@ -104,7 +104,69 @@ pub const tpConfigDigest = hy4_tp.tpConfigDigest;
 
 pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     try config_file.parseFamily(config, root, cfg_obj);
-    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try @import("sushi_trellis").parseQuantBlock(b)).rate;
+    if (config_file.ofMut(config)) |c| {
+        if (root.get("quantization")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+        if (root.get("quantization_config")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+        if (cfg_obj.get("quantization_config")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+    }
+    if (root.get("trunk_quant")) |b| {
+        const spec = try @import("sushi_trellis").parseQuantBlock(b);
+        if (!spec.codebook.hasTable()) return error.UnsupportedHy4Config;
+        config.trunk_quant_rate = spec.rate;
+    }
+    if (root.get("expert_quant") != null) {
+        const spec = try @import("sushi_trellis").parseExpertQuant(root);
+        if (!spec.codebook.hasTable()) return error.UnsupportedHy4Config;
+        if (config_file.ofMut(config)) |c| c.has_expert_quant = true;
+    }
+}
+
+pub fn parseDir(config: *Config, _: std.mem.Allocator, model_dir: []const u8) !void {
+    const c = config_file.ofMut(config) orelse return;
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return;
+    if (config.first_k_dense_replace >= config.num_hidden_layers) return;
+    if (@import("../checkpoint_catalog.zig").CheckpointCatalog.currentFor(model_dir)) |cat| {
+        c.index_unresolved = cat.has_index;
+        return;
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return;
+    defer dir.close(io);
+    for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |name| {
+        if (dir.statFile(io, name, .{})) |_| {
+            c.index_unresolved = true;
+            return;
+        } else |_| {}
+    }
+}
+
+pub fn adoptLayout(config: *Config) void {
+    const c = config_file.ofMut(config) orelse return;
+    const expected_match = if (c.has_expert_quant)
+        config.expert_layout == .trellis_k4
+    else
+        config.expert_layout == .bf16_fused;
+    c.index_unresolved = !expected_match;
+}
+
+const cooler_gap_msg = "Sushi Cooler runs Hy4.1-Flash STQ packs and BF16 checkpoints only";
+
+/// Hy4.1-Flash runs STQ packs and BF16 checkpoints on Sushi Cooler; refuse affine, MXFP4/8, and non-STQ formats cleanly.
+pub fn coolerGap(config: *const Config) ?[]const u8 {
+    if (config.quant_bits != 0 or config.quant_mode != .affine or config.quant_overrides_hash != 0) return cooler_gap_msg;
+    if (config_file.ofPtr(config)) |c| if (c.unsupported_quant_config or c.index_unresolved) return cooler_gap_msg;
+    if (config.trunk_quant) |t| if (!t.codebook.hasTable()) return cooler_gap_msg;
+    return switch (config.expert_layout) {
+        .bf16_fused => null,
+        .trellis_k4 => if (config.expert_quant_codebook.hasTable()) null else cooler_gap_msg,
+        else => cooler_gap_msg,
+    };
 }
 
 pub fn releaseOwn() !OwnConfig {
@@ -174,6 +236,13 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         // Ensure host router biases and per-layer q05 anchors are always ready even when `--ssd-prefetch 0`.
         try st.model.?.initPrefetchBias();
     }
+    const all_resident = if (shell.expert_stream) |eng| eng.allResident() else !config.expert_streaming;
+    st.model.?.verify_rows_cap = config_file.burstVerifyRowsFor(
+        all_resident,
+        tp_shard != null or tp_mod.on(),
+        st.drafter != null,
+        @import("sushi_trellis").kernels.gemmNaxOn(),
+    );
     arch_host.finishCoolerBoot(&config);
     return shell;
 }
@@ -191,6 +260,8 @@ pub fn drafterOn(config: *const Config) bool {
     const c = config_file.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.dfly.layers > 0;
 }
+
+pub const resetColdRequest = HostSpec.resetColdRequest;
 
 const HostSpec = struct {
     pub const arch_field = "hy4flash";
@@ -268,9 +339,17 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("dfly fusion", @backingInt(c.dfly.mtp_fusion));
         d.addInt("dfly conf", @intFromBool(c.dfly.enable_confidence_head));
         d.addInt("dfly anchor", @intFromBool(c.dfly.sample_from_anchor));
+        const burst_rows = config_file.burstVerifyRowsFor(
+            config_file.isResidentConfig(config),
+            tp_rs.size > 1 or tp_mod.on(),
+            true,
+            @import("sushi_trellis").kernels.gemmNaxOn(),
+        );
+        if (burst_rows > config_file.verify_rows_max) d.addInt("burst verify rows", burst_rows);
     }
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
+    if (flags.packedPrefillEnvOn()) d.addInt("packed prefill", 1);
     return d.hex();
 }
 
@@ -293,8 +372,15 @@ fn archWarmMarkerFor(
     const dfly_on = drafterOn(config);
     d.addInt("dfly21", @intFromBool(dfly_on));
     d.addInt("drafts", if (dfly_on) config_file.ofPtr(config).?.dfly.draft else 0);
+    if (dfly_on) {
+        const res = if (engine) |e| e.allResident() else config_file.isResidentConfig(config);
+        const tp_rs = hy4_tp.resolvedRankSizeOrSingle(config);
+        const burst_rows = config_file.burstVerifyRowsFor(res, tp_rs.size > 1 or tp_mod.on(), true, @import("sushi_trellis").kernels.gemmNaxOn());
+        if (burst_rows > config_file.verify_rows_max) d.addInt("burst verify rows", burst_rows);
+    }
     if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
     if (trunk_rates) |h| d.add("trunk banks", &h);
+    d.addInt("packed prefill warm", 1);
     return d.hex();
 }
 
@@ -760,6 +846,32 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
     return planHost().forwardIds(xfm, ids);
 }
 
+pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
+    return @import("hy4_macro.zig").chunkMaxFor(xfm, ctx, base_step);
+}
+
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !api.Arr {
+    const st = hy4_state.of(xfm);
+    const m = st.model orelse return error.Hy4ModelMissing;
+    const scope = m.enterForward(hy4_state.requestOf(ctx));
+    defer scope.endForward();
+    const r = m.req();
+    if (ctx.cache.step == 0) {
+        hy4_state.dropVerifyReq(m, r, false);
+        try HostSpec.resetColdRequest(m, r, ctx.cache.config);
+    }
+    if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
+    const reserve_goal: usize = if (ctx.cache.end_tokens > 0)
+        @max(ctx.cache.end_tokens, r.pos + ids.len)
+    else if (m.plans != null and r.pos + ids.len > r.reach)
+        @max(r.reach, r.pos + ids.len)
+    else
+        0;
+    if (reserve_goal > 0) try m.reserveFor(reserve_goal);
+    try @import("hy4_macro.zig").forward(xfm, ctx, ids);
+    return api.none;
+}
+
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
     if (ctx.vision_embeddings != null and tp_mod.on()) {
         @import("../log.zig").err("hy_v4_flash: multimodal vision splice is not yet supported under TP2\n", .{});
@@ -895,6 +1007,9 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .sample_end = sampleEnd,
     .sample_fail = sampleFail,
     .forward_ids = forwardIds,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
+    .macro_prefill_captures = true,
     .serve_load_lines = flags.serve.loadLines,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,

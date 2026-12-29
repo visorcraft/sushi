@@ -98,7 +98,7 @@ pub const ForwardCtx = struct {
     vision_embeddings: ?mlx.mlx_array,
     vision_splice_offset: usize = 0,
     ahead_ids: []const i32 = &.{},
-    ple_ahead_warmed: bool = false,
+    ahead_ids_warmed: bool = false,
     ahead_min_rows: usize = 0,
     prefill_rest: usize = 0,
     holds_point: bool = false,
@@ -126,6 +126,10 @@ pub const MacroCapture = struct {
     point_grid: usize,
     /// Absolute position of the group's first row.
     base: usize,
+    /// True when the caller immediately persists `points` via an SSD write-through hook (which releases
+    /// zero-copy row views before the next forward); false means RAM-only, so restore-point models must
+    /// release row views immediately to keep growable row stores sole under D97 arenas.
+    to_ssd: bool = false,
     points: std.ArrayList(ssm_cache.SSMCheckpoint) = .empty,
 
     pub fn clearHidden(self: *MacroCapture) void {

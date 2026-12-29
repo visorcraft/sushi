@@ -28,7 +28,7 @@ fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
 }
 
 const verify_max = types.verify_max;
-const prime_tail_max = 512;
+pub const prime_tail_max = 512;
 const Verify = state.Verify;
 const bytes = types.bytes;
 
@@ -63,36 +63,55 @@ const warm_index_rows = blk: {
     break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 256, 32 } };
 };
 
-fn warmIndexScore(n_heads: u32) !void {
-    if (n_heads == 0 or n_heads > 64) return;
+const warm_index_rows_nax = blk: {
+    const idx = @import("mistral5_index.zig");
+    break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 16, idx.specs[4], 128, 32 } };
+};
+
+fn warmIndexScoreSpec(
+    n_heads: u32,
+    comptime spec: @import("mistral5_mlp.zig").custom.KernelSpec,
+    t: c_int,
+    group: c_int,
+    ktile: c_int,
+    keys: Arr,
+    start: Arr,
+) !void {
     const mlp = @import("mistral5_mlp.zig");
     const idx = @import("mistral5_index.zig");
     const h: c_int = @intCast(n_heads);
-    const start = try api.zeros(&.{1}, .int32);
-    defer api.free(start);
-    const keys = try api.zeros(&.{ 8, 132 }, .uint8);
-    defer api.free(keys);
     const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
     const wbits: c_int = @bitCast(wscale);
-    inline for (warm_index_rows) |row| {
-        const t: c_int = row[0];
-        const spec = row[1];
-        const group: c_int = row[2];
-        const ktile: c_int = row[3];
-        const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
-        defer api.free(fq);
-        const weights = try api.zeros(&.{ t, h }, .bfloat16);
-        defer api.free(weights);
-        var cfg: api.KernelConfig = .{
-            .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
-            .group = .{ group, 1, 1 },
-        };
-        try cfg.addOutput(&.{ t, idx.topk }, .float32);
-        try cfg.addTemplate("N_HEADS", .{ .int = h });
-        try cfg.addTemplate("WSCALE", .{ .int = wbits });
-        const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
-        defer api.free(scores);
-        try api.evalAll(&.{scores});
+    const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
+    defer api.free(fq);
+    const weights = try api.zeros(&.{ t, h }, .bfloat16);
+    defer api.free(weights);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
+        .group = .{ group, 1, 1 },
+    };
+    try cfg.addOutput(&.{ t, idx.topk }, .float32);
+    try cfg.addTemplate("N_HEADS", .{ .int = h });
+    try cfg.addTemplate("WSCALE", .{ .int = wbits });
+    const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
+    defer api.free(scores);
+    try api.evalAll(&.{scores});
+}
+
+fn warmIndexScore(n_heads: u32, has_g17: bool) !void {
+    if (n_heads == 0 or n_heads > 64) return;
+    const start = try api.zeros(&.{1}, .int32);
+    defer api.free(start);
+    const keys = try api.zeros(&.{ 16, 132 }, .uint8);
+    defer api.free(keys);
+    if (has_g17) {
+        inline for (warm_index_rows_nax) |row| {
+            try warmIndexScoreSpec(n_heads, row[1], row[0], row[2], row[3], keys, start);
+        }
+    } else {
+        inline for (warm_index_rows) |row| {
+            try warmIndexScoreSpec(n_heads, row[1], row[0], row[2], row[3], keys, start);
+        }
     }
 }
 
@@ -557,6 +576,27 @@ fn warmMoeAndGdpPipelines(
             defer api.free(mixed);
             try api.evalAll(&.{mixed});
         }
+        // Warm unfused wide residual write (EXTRA=false/true) and read (DUAL=false/true) for wave-major macro prefill (`late_pipelines == 0`).
+        if (c.dim > 0 and c.dim <= @as(u32, @intCast(@import("mistral5_wide_res.zig").max_dim))) {
+            const wide = @import("mistral5_wide_res.zig");
+            const d_c: c_int = @intCast(c.dim);
+            const st = try api.zeros(&.{ 1, 3 * d_c }, .float32);
+            defer api.free(st);
+            const u = try api.zeros(&.{ 1, d_c }, .bfloat16);
+            defer api.free(u);
+            const lg = try api.zeros(&.{3}, .float32);
+            defer api.free(lg);
+            const nw = try api.zeros(&.{d_c}, .bfloat16);
+            defer api.free(nw);
+            const rd: wide.Read = .{ .logits = lg, .weight = nw, .eps = c.norm_eps };
+            try wide.writeWithForget(st, u, null, lg, lg, c.wide_res.max_forget);
+            try wide.writeWithForget(st, u, u, lg, lg, c.wide_res.max_forget);
+            const ro = try wide.wideResidualReadout(st, rd);
+            defer api.free(ro);
+            const rd_dual = try wide.read(st, rd, rd);
+            defer api.free(rd_dual);
+            try api.evalAll(&.{ st, ro, rd_dual });
+        }
     }
 
     // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=16/32/128 buckets
@@ -684,6 +724,17 @@ fn warmMoeAndGdpPipelines(
             const y = try trace.applyPackedTraceBatch(&caches, p_in, 1, params, opts, &holds, &hist_seqs);
             defer api.free(y);
             try api.evalAll(&.{y});
+
+            // Warm `sushi_m5_gdp_step1` (`rows == 1`) across `COLD=true/false` so both PSOs are
+            // cached before seal / `dryNoPipeline()` plan recording (avoiding 1024-thread dry fallback on M1/M2).
+            const p_one = try api.zeros(&.{ 1, packed_w }, .bfloat16);
+            defer api.free(p_one);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const y1 = try gdp.applyPacked(&c0, p_one, params, opts);
+                defer api.free(y1);
+                try api.evalAll(&.{y1});
+            }
 
             // Warm both `sushi_m5_gdp_step_trace_fused` specializations (`TILE8=false` for rows 1..4
             // and `TILE8=true` for rows 5..16) across `COLD=true/false` so req=1 compiles zero PSOs.
@@ -838,6 +889,21 @@ fn warmMoeAndGdpPipelines(
         if (trunk_idx_heads != 0) try warmIndexWave(s, trunk_idx_heads);
         if (c.mtp) |m| {
             if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_idx_heads) try warmIndexWave(s, m.dsa.n_heads);
+        }
+    }
+
+    // 5b. Single-slot DSA index scorers (scalar + G17 NAX / non-NAX MMA) for both resident and kv-offload paths.
+    {
+        var trunk_idx_heads: u32 = 0;
+        for (c.layerSlice()) |l| {
+            if (l.has_indexer) {
+                trunk_idx_heads = c.dsa.n_heads;
+                break;
+            }
+        }
+        if (trunk_idx_heads != 0) try warmIndexScore(trunk_idx_heads, has_g17);
+        if (c.mtp) |m| {
+            if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_idx_heads) try warmIndexScore(m.dsa.n_heads, has_g17);
         }
     }
 
@@ -1014,18 +1080,6 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
         }
     }
     try fast6.warmNonNaxGemmTile(s);
-
-    var trunk_heads: u32 = 0;
-    for (c.layerSlice()) |l| {
-        if (l.has_indexer) {
-            trunk_heads = c.dsa.n_heads;
-            break;
-        }
-    }
-    if (trunk_heads != 0) try warmIndexScore(trunk_heads);
-    if (c.mtp) |m| {
-        if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_heads) try warmIndexScore(m.dsa.n_heads);
-    }
 }
 
 pub const rows = types.rows;
@@ -1053,6 +1107,9 @@ pub const Model = struct {
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
+    lora_info: types.LoraRuntimeInfo = .{},
+    macro_base_step: usize = 0,
+    macro_logged: bool = false,
     sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
     restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
 
@@ -1111,9 +1168,11 @@ pub const Model = struct {
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         const shard = try types.ShardInfo.fromModelConfig(cfg);
-        var c_full = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
+        const c_full_orig = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
+        var c_full = c_full_orig;
         if (!cfg.stream_mtp_head or shard.isFollower()) c_full.mtp = null;
         const c = shard.localConfig(c_full);
+        if (cfg.lora.spec.isRequested() and shard.isActive()) return error.LoraUnsupportedTarget;
         if (shard.isActive()) {
             tp.setPlannedSize(shard.size);
             @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, experts=[{d}..{d}))\n", .{
@@ -1139,6 +1198,10 @@ pub const Model = struct {
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
         var bound = try schema.ModelWeights.initWithShard(a, &c_full, w, cfg.has_vision and !shard.isFollower(), streaming, shard);
         errdefer bound.deinit(a);
+        const lora_info: types.LoraRuntimeInfo = if (cfg.lora.spec.isRequested())
+            try @import("mistral5_lora_rt.zig").loadAndBind(a, std.Io.Threaded.global_single_threaded.io(), cfg, &c_full_orig, &bound, s)
+        else
+            .{};
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
@@ -1230,6 +1293,7 @@ pub const Model = struct {
             .kv_offload = kv_off,
             .s = s,
             .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
+            .lora_info = lora_info,
             .mtp_enabled = c.mtp != null,
             .own = .{
                 .spec = state.Spec.fromConfig(&c),
@@ -1282,15 +1346,18 @@ pub const Model = struct {
         const mlp = @import("mistral5_mlp.zig");
         const t = try mlp.rows(x, @intCast(self.config.dim));
         const o = self.weights.output;
-        if (o.mode == .fast6_g1) return @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
-        if (o.mode == .fast8) return @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
-        const vocab: c_int = @intCast(self.config.vocab_size);
-        if (mlp.rowsShapeAny(x, o.weight)) return headRows(x, o.weight, t);
-        var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
-        try cfg.addOutput(&.{ t, vocab }, .float32);
-        try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
-        try cfg.addTemplate("V", .{ .int = vocab });
-        return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
+        const raw = blk: {
+            if (o.mode == .fast6_g1) break :blk try @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
+            if (o.mode == .fast8) break :blk try @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
+            const vocab: c_int = @intCast(self.config.vocab_size);
+            if (mlp.rowsShapeAny(x, o.weight)) break :blk try headRows(x, o.weight, t);
+            var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
+            try cfg.addOutput(&.{ t, vocab }, .float32);
+            try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
+            try cfg.addTemplate("V", .{ .int = vocab });
+            break :blk try api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
+        };
+        return fwd.applyLoraConsumeBase(self.s, raw, x, o.lora, .float32);
     }
 
     /// `x [T, D]` against the BF16 head as FP32 logits, up to `rows_max` rows a launch.
@@ -1455,6 +1522,7 @@ pub const Model = struct {
     }
 
     pub fn verifyPlainGreedy(self: *Model, r: *Request, id: u32, suppress: ?Arr) !Arr {
+        if (!self.greedyHeadSupported()) return error.GreedyHeadUnsupported;
         if (r.verify != null) return error.Mistral5VerifyOpen;
         const keep = r.plain_keep_hidden;
         r.plain_keep_hidden = false;
@@ -1465,7 +1533,42 @@ pub const Model = struct {
     }
 
     pub fn forwardVerifyGreedy(self: *Model, r: *Request, ids: []const u32, suppress: ?Arr) !Arr {
+        if (!self.greedyHeadSupported()) return error.GreedyHeadUnsupported;
         return self.forwardChunk(r, ids, null, .greedy_rows, 0, suppress);
+    }
+
+    /// Primes MTP head KV for the tail `[first .. n)` of a macro prefill sub-chunk starting at
+    /// absolute position `base`, where `h_tail` holds `h[first -| 1 .. n]` (at most `prime_tail_max + 1`
+    /// rows) and `emb_tail` holds `emb[first .. n]` when `first < n` (at most `prime_tail_max` rows).
+    /// Bit-exact with `updateHistory` + `primeAt` without retaining full chunk embeddings across layers.
+    pub fn primeAtMacroTail(
+        self: *Model,
+        r: *Request,
+        base: usize,
+        n: usize,
+        first: usize,
+        emb_tail: Arr,
+        h_tail: Arr,
+    ) !void {
+        const h_start = first -| 1;
+        const h_rows = n - h_start;
+        if (r.mtp_enabled) {
+            const pos = (base + first) -| 1;
+            try r.clearMtpRows(base -| 1, pos);
+            if (n > first) {
+                const prev = if (n > 1) try rows(h_tail, 0, n - 1 - h_start) else api.none;
+                defer api.free(prev);
+                const joined = if (first == 0 and n > 1) try api.concat(&.{ r.hidden, prev }, 0) else api.none;
+                defer api.free(joined);
+                const history = if (first != 0) prev else if (n == 1) r.hidden else joined;
+                api.free(try mtp.prime(self, r, pos, emb_tail, history));
+            }
+        }
+        const last = try rows(h_tail, h_rows - 1, h_rows);
+        defer api.free(last);
+        const saved = if (api.core_mod.of(last).store.len == bytes(last)) try api.retain(last) else try api.copyOwned(last);
+        api.free(r.hidden);
+        r.hidden = saved;
     }
 
     /// At target position i, head row i-1 consumes (token[i], target_hidden[i-1]).
@@ -1517,6 +1620,7 @@ pub const Model = struct {
     /// (verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`);
     /// `fast8` stays restricted to 262144 so 131072-vocab MXFP4 remains bit-exact on its W8A8 head.
     pub fn greedyHeadSupported(self: *const Model) bool {
+        if (self.weights.output.hasLora()) return false;
         const mode = self.weights.output.mode;
         return self.greedy_head and switch (mode) {
             .fast6_g1 => self.config.vocab_size == 131072 or self.config.vocab_size == 262144,
@@ -1624,7 +1728,7 @@ pub const Model = struct {
     }
 };
 
-fn primeRest(ctx: *const trunk.ForwardCtx) usize {
+pub fn primeRest(ctx: *const trunk.ForwardCtx) usize {
     // A captured prefix can become the end of a later prompt.
     return if (ctx.holds_point) 0 else ctx.prefill_rest;
 }
@@ -2373,11 +2477,19 @@ test "mistral5 GDP replay commit swaps standalone post_hist only on full accept"
     try std.testing.expectEqualSlices(f32, &post_h, try api.data(f32, cache.hist));
 }
 
-test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups)" {
+test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups) and score_nax with 128 threads (4 SIMD groups)" {
     const idx = @import("mistral5_index.zig");
     const mma = warm_index_rows[1];
     try std.testing.expectEqualStrings(idx.specs[3].name, mma[1].name);
     try std.testing.expectEqual(256, mma[2]);
+    const scalar = warm_index_rows_nax[0];
+    const nax = warm_index_rows_nax[1];
+    try std.testing.expectEqualStrings(idx.specs[2].name, scalar[1].name);
+    try std.testing.expectEqual(32, scalar[2]);
+    try std.testing.expectEqual(@as(c_int, 16), nax[0]);
+    try std.testing.expectEqualStrings(idx.specs[4].name, nax[1].name);
+    try std.testing.expect(nax[1].nax);
+    try std.testing.expectEqual(128, nax[2]);
 }
 
 test "mistral5 Model.init leaves caller weight map intact on warmup failure" {

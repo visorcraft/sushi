@@ -12,6 +12,7 @@ const header_view = @import("sushibar/header_view.zig");
 const port_field = @import("sushibar/port_field.zig");
 const button_row = @import("sushibar/button_row.zig");
 const log_view = @import("sushibar/log_view.zig");
+const presets_view = @import("sushibar/presets_view.zig");
 const port_row = @import("sushibar/port_row.zig");
 const main_bar = @import("sushibar/main_bar.zig");
 const bar_button = @import("sushibar/bar_button.zig");
@@ -21,17 +22,18 @@ const render_gallery = @import("sushibar/render_gallery.zig");
 const Str = logic.FixedStr;
 
 const usage =
-    \\usage: sushibar [--port <n>]
+    \\usage: sushibar [--port <n>] [-- <sushi-args...>]
     \\
     \\Puts sushi in the menu bar: the generation speed in tok/s as the title, and a menu to start and stop a server,
-    \\switch the port, bind the started servers to the LAN or this Mac alone, update sushi, and open
-    \\the dashboard, chat, models and settings pages.
+    \\switch the port, bind the started servers to the LAN or this Mac alone, configure launch presets, update sushi,
+    \\and open the dashboard, chat, models and settings pages.
     \\It detaches from the terminal.
     \\
-    \\  --port <n>   Port of the server to watch and start (default: the port last chosen
-    \\               in the menu, else the default port: `server.port` in
-    \\               ~/.sushi/model-settings.json, else {d})
-    \\  --help       This text
+    \\  --port <n>          Port of the server to watch and start (default: the port last chosen
+    \\                      in the menu, else the default port: `server.port` in
+    \\                      ~/.sushi/model-settings.json, else {d})
+    \\  -- <sushi-args...>  Extra arguments appended verbatim when sushibar starts `sushi --serve`
+    \\  --help              This text
     \\
 ;
 
@@ -107,6 +109,11 @@ var g_default_port: u16 = logic.default_port;
 var g_saved: logic.SavedPorts = .{};
 /// The "Listen on LAN" switch: Start binds `lan_host` while it is on. The main thread's.
 var g_lan: bool = false;
+/// 5 saved launch preset slots (`sushibar.json`), plus active launch-arg source and optional CLI `--` tail.
+var g_presets: logic.PresetStore = .{};
+var g_launch_source: logic.ActiveSource = .default;
+var g_cli_tail: []const []const u8 = &.{};
+var g_cli_tail_z: []const [:0]const u8 = &.{};
 var g_home: []const u8 = "";
 var g_sushi_found = false;
 var g_sibling_brew = false;
@@ -135,8 +142,10 @@ fn notifyMain() void {
 
 fn writeSaved(p: u16) void {
     var text: [logic.saved_max_bytes]u8 = undefined;
+    const data = logic.formatSavedWithPresets(&text, p, g_saved.items(), g_last_model.get(), g_lan, g_presets);
+    if (data.len == 0) return;
     io_util.makeDirPath(g_io, std.fs.path.dirname(g_saved_path) orelse ".") catch {};
-    std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = g_saved_path, .data = logic.formatSaved(&text, p, g_saved.items(), g_last_model.get(), g_lan) }) catch {};
+    proc.writeFileAtomic(g_io, g_saved_path, data) catch {};
 }
 
 fn readDefaultPort() u16 {
@@ -191,6 +200,18 @@ fn serverPidPath(buf: []u8, p: u16) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/.sushi/{s}{d}.pid", .{ g_home, logic.server_pid_prefix, p }) catch "";
 }
 
+fn serverErrPath(buf: []u8, p: u16) ?[:0]const u8 {
+    if (g_home.len == 0) return null;
+    return std.fmt.bufPrintSentinel(buf, "{s}/.sushi/sushibar-start-{d}.err", .{ g_home, p }, 0) catch null;
+}
+
+fn removeServerErr(p: u16) void {
+    var eb: [std.fs.max_path_bytes]u8 = undefined;
+    if (serverErrPath(&eb, p)) |path| {
+        std.Io.Dir.cwd().deleteFile(g_io, path) catch {};
+    }
+}
+
 var own_cache_valid = false;
 var own_cache_port: u16 = 0;
 var own_cache_entry: ?logic.PidEntry = null;
@@ -224,6 +245,26 @@ fn hasStartingChild() bool {
     return false;
 }
 
+/// Reads the tail (up to `buf.len` bytes) of a startup stderr capture file so a final refusal line
+/// after verbose startup logging is never truncated away.
+fn readServerErrTail(io: std.Io, path: []const u8, buf: []u8) []const u8 {
+    if (buf.len == 0) return "";
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
+    defer file.close(io);
+    const st = file.stat(io) catch return "";
+    if (st.size == 0) return "";
+    const start: u64 = if (st.size > buf.len) st.size - buf.len else 0;
+    const n = file.readPositionalAll(io, buf, start) catch return "";
+    const slice = buf[0..n];
+    if (start > 0) {
+        if (std.mem.indexOfScalar(u8, slice, '\n')) |nl| {
+            const after = slice[nl + 1 ..];
+            if (std.mem.trim(u8, after, " \t\r\n").len > 0) return after;
+        }
+    }
+    return slice;
+}
+
 fn reapStarted() void {
     for (&started) |*st| {
         if (st.pid == 0) continue;
@@ -237,10 +278,21 @@ fn reapStarted() void {
         if (got != st.pid) continue;
         invalidateOwnCache();
         if (!st.stopping) {
-            var nb: [160]u8 = undefined;
+            var eb: [std.fs.max_path_bytes]u8 = undefined;
+            var err_buf: [4096]u8 = undefined;
+            var err_text: []const u8 = "";
+            if (!st.answered) {
+                if (serverErrPath(&eb, st.port)) |ep| {
+                    err_text = readServerErrTail(g_io, ep, &err_buf);
+                }
+            }
+            removeServerErr(st.port);
+            var nb: [poller.note_cap]u8 = undefined;
             const how = logic.exitOf(@bitCast(status));
-            poller.setServerProblem(logic.startedExitNote(&nb, st.*, how), st.port);
+            poller.setServerProblem(logic.startedFailureNote(&nb, st.*, how, err_text), st.port);
             if (st.answered) g_watch.reaped(st.port, io_util.nowMs(g_io));
+        } else {
+            removeServerErr(st.port);
         }
         st.* = .{};
     }
@@ -272,7 +324,10 @@ fn syncProbes() void {
     const ports = logic.unansweredPorts(&started, &pend);
     poller.lock();
     defer poller.unlock();
-    for (poller.shared.answered_ports[0..poller.shared.answered_n]) |ap| logic.markAnswered(&started, ap);
+    for (poller.shared.answered_ports[0..poller.shared.answered_n]) |ap| {
+        logic.markAnswered(&started, ap);
+        removeServerErr(ap);
+    }
     poller.shared.answered_n = 0;
     poller.shared.probe_n = ports.len;
     @memcpy(poller.shared.probe_ports[0..ports.len], ports);
@@ -285,16 +340,51 @@ fn markStopping(pid: i32) void {
 }
 
 fn startServer() void {
+    presets_view.flushPendingSave();
     var sb: [poller.path_cap]u8 = undefined;
     const sushi = poller.siblingNow(&sb, poller.server_exe) orelse return poller.setProblem("could not find sushi beside sushibar");
     if (ownServer() != null) return;
     var port_buf: [8:0]u8 = undefined;
     const p = poller.port();
     const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{p}, 0) catch return;
-    const argv_loopback = [_][*:0]const u8{ sushi.ptr, "--serve", "--port", port_z.ptr };
-    const argv_lan = [_][*:0]const u8{ sushi.ptr, "--serve", "--port", port_z.ptr, "--host", logic.lan_host };
-    const argv: []const [*:0]const u8 = if (g_lan) &argv_lan else &argv_loopback;
-    const pid = proc.spawnDetached(argv, false) catch return poller.setProblem("could not start sushi");
+
+    var tok_buf: [logic.expanded_args_cap]u8 = undefined;
+    var parsed: logic.TokenizedArgs = .{};
+    const extra: []const []const u8 = switch (g_launch_source) {
+        .cli => g_cli_tail,
+        .preset => blk: {
+            const slot = g_presets.activePreset() orelse break :blk &.{};
+            if (!slot.hasArgs()) break :blk &.{};
+            logic.tokenizeCustomArgsWithHome(slot.args.get(), g_home, &tok_buf, &parsed) catch |err| {
+                return poller.setPresetProblem(logic.customArgsShortNote(err));
+            };
+            if (logic.validateTokens(parsed.slice())) |verr| {
+                return poller.setPresetProblem(logic.customArgsShortNote(verr));
+            }
+            break :blk parsed.slice();
+        },
+        .default => &.{},
+    };
+
+    var argv_str: [8192]u8 = undefined;
+    var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
+    const argv = logic.buildServerArgv(sushi.ptr, port_z.ptr, g_lan, extra, &argv_str, &argv_buf) catch |err| {
+        const mapped: logic.CustomArgsError = switch (err) {
+            error.ConflictingFlag => if (logic.argsHaveConflictingPort(extra)) error.ConflictingPortFlag else error.ConflictingFlag,
+            error.TooManyArgs => error.TooManyArgs,
+            error.BufferTooSmall => error.BufferTooSmall,
+        };
+        return poller.setPresetProblem(logic.customArgsShortNote(mapped));
+    };
+    var err_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const err_path_z = serverErrPath(&err_path_buf, p);
+    if (err_path_z) |ep| {
+        io_util.makeDirPath(g_io, std.fs.path.dirname(ep) orelse ".") catch {};
+    }
+    const pid = proc.spawnDetachedWithStderr(argv, false, if (err_path_z) |ep| ep.ptr else null) catch {
+        removeServerErr(p);
+        return poller.setProblem("could not start sushi");
+    };
     poller.setNote("");
     poller.pollSoon();
     g_watch.started(p);
@@ -398,6 +488,7 @@ fn forceStop() void {
     };
     if (pid != g_stop_sent.pid) return;
     markStopping(pid);
+    removeServerErr(p);
     proc.kill(pid);
     noteStopped(p, pid);
 }
@@ -411,6 +502,7 @@ fn stopServer() void {
         .none => {},
         .now => |pid| {
             markStopping(pid);
+            removeServerErr(p);
             proc.terminate(pid);
             noteStopped(p, pid);
         },
@@ -456,12 +548,14 @@ fn quitStop() void {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const e = proc.verifiedPid(g_io, serverPidPath(&pb, p), poller.server_exe, true) orelse continue;
         markStopping(e.pid);
+        removeServerErr(p);
         proc.terminate(e.pid);
     }
     quit();
 }
 
 fn quit() void {
+    presets_view.flushPendingSave();
     if (proc.verifiedPid(g_io, g_bar_pid_path, poller.bar_exe, false)) |e| {
         if (e.pid == proc.selfPid()) proc.removePid(g_io, g_bar_pid_path);
     }
@@ -601,14 +695,19 @@ fn showWhy(why: []const u8) void {
     setText(why_mi, "setToolTip:", if (std.mem.eql(u8, drawn, why)) "" else why);
 }
 
-/// The note item: grey and inert for news, orange and a click to the Log window for a problem. The menu keeps its
-/// width by fitting `title` to `header_view.width`; the tooltip has the whole `full` text.
+/// The note item: grey and inert for news, orange and a click to Launch Presets (for preset errors) or the Log
+/// window (for all other problems). The menu keeps its width by fitting `title` to `header_view.width`; the
+/// tooltip has the whole `full` text.
 fn showNote(title: []const u8, full: []const u8, problem: bool) void {
+    showNoteWithKind(title, full, problem, .other);
+}
+
+fn showNoteWithKind(title: []const u8, full: []const u8, problem: bool, kind: logic.NoteKind) void {
     var w = std.hash.Wyhash.init(0);
     w.update(title);
     w.update("\x00");
     w.update(full);
-    w.update(std.mem.asBytes(&@intFromBool(problem)));
+    w.update(std.mem.asBytes(&.{ @intFromBool(problem), @backingInt(kind) }));
     const sig = w.final();
     if (shown_note_sig == sig) return;
     shown_note_sig = sig;
@@ -626,7 +725,7 @@ fn showNote(title: []const u8, full: []const u8, problem: bool) void {
     setText(note_mi, "setTitle:", drawn);
     setText(note_mi, "setToolTip:", full);
     objc.msg(void, note_mi, "setEnabled:", .{problem});
-    objc.msg(void, note_mi, "setAction:", .{if (problem) objc.sel("showLog:") else null});
+    objc.msg(void, note_mi, "setAction:", .{if (!problem) null else if (kind == .presets) objc.sel("showPresets:") else objc.sel("showLog:")});
     if (!problem) return objc.msg(void, note_mi, "setAttributedTitle:", .{@as(objc.id, null)});
     const attrs = header_view.noteAttributes();
     const text = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ objc.nsText(drawn), attrs });
@@ -772,10 +871,14 @@ fn refresh() void {
     };
     const relaunch = sh.relaunch;
     var note_problem = sh.note_problem;
+    var note_kind = sh.note_kind;
     const model_full_len = if (fresh) sh.model_full_len else 0;
     poller.unlock();
 
-    if (view.link == .up or view.link == .metrics_off) logic.markAnswered(&started, p);
+    if (view.link == .up or view.link == .metrics_off) {
+        logic.markAnswered(&started, p);
+        removeServerErr(p);
+    }
     syncProbes();
     switch (logic.rememberModel(g_last_model.get(), model, model_full_len)) {
         .store => {
@@ -800,6 +903,7 @@ fn refresh() void {
             poller.clearNote();
             uv_base.note = "";
             note_problem = false;
+            note_kind = .other;
         }
         poller.unlock();
     }
@@ -861,6 +965,7 @@ fn refresh() void {
 
     if (relaunch) relaunchSelf(p);
     syncTimers(now);
+    presets_view.syncRuntime(p, g_lan, view.link == .up or view.link == .metrics_off or starting);
 
     // Skip all menu-interior AppKit updates while the menu is closed (rebuilt right before opening in menuWillOpen:).
     const need_menu = poller.menu_open.load(.acquire) or test_polls > 0;
@@ -930,6 +1035,9 @@ fn refresh() void {
     });
     model_action = mb.action;
     button_row.setLoad(.{ .label = mb.label, .symbol = mb.symbol, .tip = mb.tip, .enabled = mb.enabled, .closes_menu = false, .spinner = mb.spinner });
+    var preset_tip: [320]u8 = undefined;
+    const pinfo = logic.presetsButtonInfoWithHome(&preset_tip, g_launch_source, g_cli_tail, &g_presets, g_home);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
     showWhy(mb.why);
     var lab: [96]u8 = undefined;
     setText(port_mi, "setTitle:", std.fmt.bufPrint(&lab, "Port {d}", .{p}) catch "Port");
@@ -946,7 +1054,7 @@ fn refresh() void {
 
     var fit_b: [logic.note_title_max + 4]u8 = undefined;
     const note_shown = if (uv.busy == .none and uv.note.len > 0) logic.fitNote(&fit_b, uv.note, logic.note_title_max) else "";
-    showNote(note_shown, uv.note, note_problem);
+    showNoteWithKind(note_shown, uv.note, note_problem, note_kind);
     var tip_b: [160]u8 = undefined;
     const update_button = logic.updateButton(&tip_b, uv);
     button_action = update_button.action;
@@ -989,8 +1097,32 @@ fn refresh() void {
     }
 }
 
-/// The sibling's version changed: run the new sushibar in this process, on the same port.
+fn buildRelaunchArgv(
+    exe: [:0]const u8,
+    port_z: [:0]const u8,
+    source: logic.ActiveSource,
+    cli_tail_z: []const [:0]const u8,
+    out_argv: [][*:0]const u8,
+) []const [*:0]const u8 {
+    out_argv[0] = exe.ptr;
+    out_argv[1] = "--port";
+    out_argv[2] = port_z.ptr;
+    var n: usize = 3;
+    if (source == .cli and cli_tail_z.len > 0 and n + 1 + cli_tail_z.len <= out_argv.len) {
+        out_argv[n] = "--";
+        n += 1;
+        for (cli_tail_z) |arg| {
+            out_argv[n] = arg.ptr;
+            n += 1;
+        }
+    }
+    return out_argv[0..n];
+}
+
+/// The sibling's version changed: run the new sushibar in this process, on the same port and preserving any CLI `--`
+/// tail only when CLI override is still the active launch source.
 fn relaunchSelf(p: u16) void {
+    presets_view.flushPendingSave();
     poller.lock();
     poller.shared.relaunch = false;
     poller.unlock();
@@ -999,7 +1131,8 @@ fn relaunchSelf(p: u16) void {
     var sb: [poller.path_cap]u8 = undefined;
     // The path sushibar was started by, so a Homebrew link lands on the new keg; brew's opt link if that is gone.
     const exe = if (poller.reachable(g_self_exe)) g_self_exe else poller.siblingNow(&sb, poller.bar_exe) orelse g_self_exe;
-    proc.execReplace(&.{ exe.ptr, "--port", pz.ptr });
+    var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
+    proc.execReplace(buildRelaunchArgv(exe, pz, g_launch_source, g_cli_tail_z, &argv_buf));
     poller.setProblem("Updated, but sushibar could not restart itself: quit and run it again");
 }
 
@@ -1245,6 +1378,32 @@ fn showLogAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
     if (log_timer == null) log_timer = objc.addTimer(0.5, menu_target, "logTick:");
 }
 
+fn onPresetsChanged(store: logic.PresetStore, source: logic.ActiveSource) void {
+    g_presets = store;
+    g_launch_source = source;
+    writeSaved(poller.port());
+    poller.lock();
+    if (poller.shared.note_kind == .presets) poller.clearNote();
+    poller.unlock();
+    var preset_tip: [320]u8 = undefined;
+    const pinfo = logic.presetsButtonInfoWithHome(&preset_tip, g_launch_source, g_cli_tail, &g_presets, g_home);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
+}
+
+fn showPresetsAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
+    presets_view.flushPendingSave();
+    const p = poller.port();
+    const own = ownServer();
+    poller.lock();
+    const link = if (poller.shared.port == p) poller.shared.view.link else .offline;
+    poller.unlock();
+    const stopping = stopping_until_ms > io_util.nowMs(g_io) and g_stopping_port == p;
+    const running = link == .up or link == .metrics_off or (own != null and link == .offline and !stopping);
+    presets_view.open(g_presets, g_launch_source, g_cli_tail, p, g_lan, running, g_home, .{
+        .on_change = &onPresetsChanged,
+    });
+}
+
 /// Follows the log while its window is open, and stops itself once the window closes.
 fn logTick(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
     if (!log_view.isVisible()) return stopLogTimer();
@@ -1262,20 +1421,25 @@ fn addMainItem(menu: objc.id, title: [*:0]const u8, comptime action: [*:0]const 
 
 fn addSubmenu(bar: objc.id, title: [*:0]const u8) objc.id {
     const item = objc.new(objc.class("NSMenuItem"));
+    objc.msg(void, item, "setTitle:", .{objc.nsString(title)});
     objc.msg(void, bar, "addItem:", .{item});
     const menu = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSMenu"), "alloc", .{}), "initWithTitle:", .{objc.nsString(title)});
     objc.msg(void, item, "setSubmenu:", .{menu});
     return menu;
 }
 
-/// An accessory app shows no menu bar, but its main menu still carries the key equivalents: without it ⌘C, ⌘A, ⌘F
-/// and ⌘W do nothing in the log window and ⌘V does nothing in the Port field.
+/// An accessory app shows no menu bar, but its main menu still carries the key equivalents: without it ⌘Z, ⇧⌘Z,
+/// ⌘C, ⌘A, ⌘F and ⌘W do nothing in utility windows and ⌘V does nothing in text fields.
 fn setMainMenu(app: objc.id) void {
     const bar = objc.new(objc.class("NSMenu"));
     const sushibar_menu = addSubmenu(bar, "sushibar");
     const quit_item = addMainItem(sushibar_menu, "Quit sushibar", "quit:", "q");
     objc.msg(void, quit_item, "setTarget:", .{menu_target});
     const edit = addSubmenu(bar, "Edit");
+    _ = addMainItem(edit, "Undo", "undo:", "z");
+    const redo = addMainItem(edit, "Redo", "redo:", "z");
+    objc.msg(void, redo, "setKeyEquivalentModifierMask:", .{@as(usize, (1 << 20) | (1 << 17))});
+    addSeparator(edit);
     _ = addMainItem(edit, "Cut", "cut:", "x");
     _ = addMainItem(edit, "Copy", "copy:", "c");
     _ = addMainItem(edit, "Paste", "paste:", "v");
@@ -1309,6 +1473,7 @@ fn runMenuBar() noreturn {
         .{ .selector = "controlTextDidChange:", .imp = @ptrCast(&textChangedAction), .types = "v@:@" },
         .{ .selector = "updateButton:", .imp = @ptrCast(&updateButtonAction), .types = "v@:@" },
         .{ .selector = "showLog:", .imp = @ptrCast(&showLogAction), .types = "v@:@" },
+        .{ .selector = "showPresets:", .imp = @ptrCast(&showPresetsAction), .types = "v@:@" },
         .{ .selector = "logTick:", .imp = @ptrCast(&logTick), .types = "v@:@" },
         .{ .selector = "openModels:", .imp = @ptrCast(&openModelsAction), .types = "v@:@" },
         .{ .selector = "openRelease:", .imp = @ptrCast(&openReleaseNotes), .types = "v@:@" },
@@ -1436,8 +1601,25 @@ fn selfPath(buf: []u8) ?[:0]const u8 {
     return buf[0..real.len :0];
 }
 
+fn reportAlreadyRunning(pid: ?i32, has_overrides: bool) noreturn {
+    if (has_overrides) {
+        if (pid) |p| {
+            std.debug.print("sushibar: already running (pid {d}); --port / -- args were not applied. Quit sushibar first or use Launch Presets.\n", .{p});
+        } else {
+            std.debug.print("sushibar: already running; --port / -- args were not applied. Quit sushibar first or use Launch Presets.\n", .{});
+        }
+        std.process.exit(1);
+    }
+    if (pid) |p| {
+        out(g_io, "sushibar is already running (pid {d})\n", .{p});
+    } else {
+        out(g_io, "sushibar is already running\n", .{});
+    }
+    std.process.exit(0);
+}
+
 /// The terminal's copy: start the detached one, wait until it has taken the pid file, and leave.
-fn detach(gpa: std.mem.Allocator, args: []const []const u8, self_exe: [:0]const u8) noreturn {
+fn detach(gpa: std.mem.Allocator, args: []const []const u8, self_exe: [:0]const u8, has_overrides: bool) noreturn {
     var argv: std.ArrayList([*:0]const u8) = .empty;
     argv.append(gpa, self_exe.ptr) catch fail("out of memory", .{});
     for (args) |a| argv.append(gpa, gpa.dupeSentinel(u8, a, 0) catch fail("out of memory", .{}).ptr) catch fail("out of memory", .{});
@@ -1449,14 +1631,12 @@ fn detach(gpa: std.mem.Allocator, args: []const []const u8, self_exe: [:0]const 
                 out(g_io, "sushibar started (pid {d}), watching port {d}\n", .{ child, poller.port() });
                 std.process.exit(0);
             }
-            out(g_io, "sushibar is already running (pid {d})\n", .{e.pid});
-            std.process.exit(0);
+            reportAlreadyRunning(e.pid, has_overrides);
         }
         if (std.c.waitpid(child, null, std.c.W.NOHANG) == child) {
             // A copy that lost the race for the single-instance lock exits at once; the winner's pid file explains it.
             if (proc.verifiedPid(g_io, g_bar_pid_path, poller.bar_exe, false)) |e| {
-                out(g_io, "sushibar is already running (pid {d})\n", .{e.pid});
-                std.process.exit(0);
+                reportAlreadyRunning(e.pid, has_overrides);
             }
             fail("the detached copy exited at once (no window server?)", .{});
         }
@@ -1483,6 +1663,7 @@ pub fn main(init: std.process.Init) !void {
     const args = list.items[1..];
 
     var explicit: ?u16 = null;
+    var cli_tail: []const []const u8 = &.{};
     switch (logic.parseArgs(args)) {
         .help => {
             out(g_io, usage, .{logic.default_port});
@@ -1497,8 +1678,20 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("sushibar: {s}: {s}\n", .{ r.arg, why });
             std.process.exit(2);
         },
-        .run => |p| explicit = p,
+        .run => |r| {
+            explicit = r.port;
+            cli_tail = r.server_tail;
+        },
     }
+    if (logic.argsHaveConflictingPort(cli_tail)) {
+        std.debug.print("sushibar: --port must be passed before -- (e.g. sushibar --port 12345 -- ...)\n", .{});
+        std.process.exit(2);
+    }
+    if (logic.argsHaveConflictingServeFlag(cli_tail)) {
+        std.debug.print("sushibar: arguments after -- cannot include -p/--prompt/--help/--version (managed by --serve)\n", .{});
+        std.process.exit(2);
+    }
+    const has_overrides = explicit != null or cli_tail.len > 0;
     if (env("SUSHIBAR_RENDER_HEADER")) |dir| render_gallery.run(g_io, gpa, dir);
     if (!logic.guiSession(env("SSH_CONNECTION"), env("SSH_TTY")))
         fail("no GUI session (this is an ssh login): run sushibar from the Mac's desktop session", .{});
@@ -1515,6 +1708,23 @@ pub fn main(init: std.process.Init) !void {
     const saved = logic.parseSaved(saved_text);
     g_saved = saved.ports;
     g_lan = saved.lan;
+    g_presets = saved.presets;
+    if (cli_tail.len > 0) {
+        const owned_tail = try gpa.alloc([]const u8, cli_tail.len);
+        const owned_tail_z = try gpa.alloc([:0]const u8, cli_tail.len);
+        for (cli_tail, 0..) |tok, i| {
+            const z = try gpa.dupeSentinel(u8, tok, 0);
+            owned_tail[i] = z;
+            owned_tail_z[i] = z;
+        }
+        g_cli_tail = owned_tail;
+        g_cli_tail_z = owned_tail_z;
+        g_launch_source = .cli;
+    } else if (g_presets.active != null) {
+        g_launch_source = .preset;
+    } else {
+        g_launch_source = .default;
+    }
     g_last_model.set(saved.model());
     poller.storePort(logic.choosePort(explicit, saved.port, g_default_port));
 
@@ -1523,19 +1733,17 @@ pub fn main(init: std.process.Init) !void {
     g_self_exe = try gpa.dupeSentinel(u8, self_exe, 0);
     if (proc.verifiedPid(g_io, g_bar_pid_path, poller.bar_exe, false)) |e| {
         if (e.pid != proc.selfPid()) {
-            out(g_io, "sushibar is already running (pid {d})\n", .{e.pid});
-            return;
+            reportAlreadyRunning(e.pid, has_overrides);
         }
     }
-    if (!proc.isSessionLeader()) detach(gpa, args, g_self_exe);
+    if (!proc.isSessionLeader()) detach(gpa, args, g_self_exe, has_overrides);
 
     // The pid file is checked and written apart; the lock is what keeps two simultaneous launches to one.
     var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
     const lock_path = std.fmt.bufPrintSentinel(&lock_buf, "{s}/.sushi/{s}", .{ g_home, lock_name }, 0) catch fail("HOME is too long", .{});
     io_util.makeDirPath(g_io, std.fs.path.dirname(lock_path) orelse ".") catch {};
     if (!proc.acquireLock(lock_path.ptr)) {
-        out(g_io, "sushibar is already running\n", .{});
-        return;
+        reportAlreadyRunning(null, has_overrides);
     }
     try proc.writePid(g_io, g_home, g_bar_pid_path, .{ .pid = proc.selfPid(), .port = poller.port() });
     poller.init(.{
@@ -1645,12 +1853,216 @@ test "a problem note or why line never widens the menu past header_view.width an
 test "the Load button tooltip keeps a long model name whole" {
     const row = button_row.createServerRow();
     defer objc.release(row);
+    const subviews = objc.msg(objc.id, row, "subviews", .{});
+    try std.testing.expectEqual(@as(usize, 3), objc.msg(usize, subviews, "count", .{}));
     const name: [150]u8 = @splat('m');
     var tip_b: [200]u8 = undefined;
     const tip = try std.fmt.bufPrint(&tip_b, "Load {s}\u{2014}é", .{&name});
     button_row.setLoad(.{ .label = "Load", .symbol = "arrow.down.circle", .tip = tip, .closes_menu = false });
-    const load = objc.msg(objc.id, objc.msg(objc.id, row, "subviews", .{}), "objectAtIndex:", .{@as(usize, 1)});
+    const load = objc.msg(objc.id, subviews, "objectAtIndex:", .{@as(usize, 1)});
     try std.testing.expectEqualStrings(tip, testToolTip(load));
+
+    // Presets `⋯` button sits at index 2 with 32 pt width, custom tooltip, and orange dot support.
+    const presets_btn = objc.msg(objc.id, subviews, "objectAtIndex:", .{@as(usize, 2)});
+    const pframe = objc.msg(objc.NSRect, presets_btn, "frame", .{});
+    try std.testing.expectEqual(@as(f64, 32), pframe.w);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = "Launch Presets — Coding: --no-vision", .dot = true, .closes_menu = true });
+    try std.testing.expectEqualStrings("Launch Presets — Coding: --no-vision", testToolTip(presets_btn));
+}
+
+test "issue 1366: presets_view creates, expands, edits, validates, auto-saves, and tears down cleanly" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+
+    const Rec = struct {
+        var changes: usize = 0;
+        var last_store: logic.PresetStore = .{};
+        var last_source: logic.ActiveSource = .default;
+        fn onChange(store: logic.PresetStore, source: logic.ActiveSource) void {
+            changes += 1;
+            last_store = store;
+            last_source = source;
+        }
+    };
+    Rec.changes = 0;
+    Rec.last_store = .{};
+    Rec.last_source = .default;
+
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+
+    presets_view.openForTest(.{}, .default, &.{}, 12345, false, .{ .on_change = &Rec.onChange });
+    defer presets_view.teardownForTest();
+
+    // Expand Slot 0 empty -> ghost placeholder is visible.
+    presets_view.expandSlotForTest(0);
+    try std.testing.expectEqual(@as(?usize, 0), presets_view.expandedForTest());
+    try std.testing.expect(!presets_view.ghostHiddenForTest(0));
+
+    // Typing args hides ghost text immediately, updates live preview, and triggers auto-save callback.
+    presets_view.setSlotTextForTest(0, "Coding 512k", "sushi serve --model /tmp/m --no-vision");
+    try std.testing.expect(presets_view.ghostHiddenForTest(0));
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
+    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --model /tmp/m --no-vision", presets_view.previewTextForTest(0));
+    try std.testing.expectEqual(@as(usize, 1), Rec.changes);
+    try std.testing.expectEqualStrings("Coding 512k", Rec.last_store.slots[0].name.get());
+
+    // Unclosed quote shows inline validation error AND blocks slot activation (radio + "Use This Slot").
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model \"/oops");
+    try std.testing.expect(std.mem.indexOf(u8, presets_view.previewTextForTest(0), "Unclosed quote") != null);
+    try std.testing.expect(!presets_view.slotCanActivateForTest(0));
+    const changes_before_blocked = Rec.changes;
+    presets_view.activateSlotForTest(0);
+    try std.testing.expectEqual(changes_before_blocked, Rec.changes);
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, null), Rec.last_store.active);
+
+    // Fixing the quote re-enables activation; clearing resets to default & brings back ghost text.
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model-dir \"/tmp/my models\" --no-vision");
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
+    presets_view.activateSlotForTest(0);
+    try std.testing.expectEqual(logic.ActiveSource.preset, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, 0), Rec.last_store.active);
+
+    presets_view.clearSlotForTest(0);
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, null), Rec.last_store.active);
+    try std.testing.expect(!presets_view.ghostHiddenForTest(0));
+
+    presets_view.selectDefaultForTest();
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+}
+
+test "issue 1366 hardening: ESC closes from editors, paste clamps stay synced, vertical scroll enabled, debounce flushes, and Edit menu has Undo/Redo" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+
+    // Verify Edit submenu carries Undo (⌘Z) and Redo (⇧⌘Z).
+    setMainMenu(app);
+    const main_menu = objc.msg(objc.id, app, "mainMenu", .{});
+    try std.testing.expect(main_menu != null);
+    const edit_item = objc.msg(objc.id, main_menu, "itemWithTitle:", .{objc.nsString("Edit")});
+    try std.testing.expect(edit_item != null);
+    const edit_menu = objc.msg(objc.id, edit_item, "submenu", .{});
+    const undo_item = objc.msg(objc.id, edit_menu, "itemWithTitle:", .{objc.nsString("Undo")});
+    const redo_item = objc.msg(objc.id, edit_menu, "itemWithTitle:", .{objc.nsString("Redo")});
+    try std.testing.expect(undo_item != null and redo_item != null);
+    try std.testing.expectEqual(objc.sel("undo:"), objc.msg(objc.SEL, undo_item, "action", .{}));
+    try std.testing.expectEqual(objc.sel("redo:"), objc.msg(objc.SEL, redo_item, "action", .{}));
+    try std.testing.expectEqual(@as(usize, (1 << 20) | (1 << 17)), objc.msg(usize, redo_item, "keyEquivalentModifierMask", .{}));
+
+    // Verify `showNoteWithKind` routes `.presets` to `showPresets:` and `.server` to `showLog:`.
+    note_mi = objc.new(objc.class("NSMenuItem"));
+    defer {
+        objc.release(note_mi);
+        note_mi = null;
+        shown_note_sig = null;
+    }
+    showNoteWithKind("Preset quote error — open Launch Presets", "Preset quote error — open Launch Presets", true, .presets);
+    try std.testing.expectEqual(objc.sel("showPresets:"), objc.msg(objc.SEL, note_mi, "action", .{}));
+    showNoteWithKind("Port 12345: error: bad flag", "Port 12345: error: bad flag", true, .server);
+    try std.testing.expectEqual(objc.sel("showLog:"), objc.msg(objc.SEL, note_mi, "action", .{}));
+
+    // Verify `buildRelaunchArgv` forwards CLI `--` tail ONLY when `.cli` is still active.
+    const tail_z = [_][:0]const u8{ "--no-vision", "--kv-quant", "8" };
+    var relaunch_buf: [16][*:0]const u8 = undefined;
+    const r_cli = buildRelaunchArgv("/bin/sushibar", "12345", .cli, &tail_z, &relaunch_buf);
+    try std.testing.expectEqual(@as(usize, 7), r_cli.len);
+    try std.testing.expectEqualStrings("--", std.mem.span(r_cli[3]));
+    try std.testing.expectEqualStrings("--no-vision", std.mem.span(r_cli[4]));
+    const r_preset = buildRelaunchArgv("/bin/sushibar", "12345", .preset, &tail_z, &relaunch_buf);
+    try std.testing.expectEqual(@as(usize, 3), r_preset.len);
+    const r_def = buildRelaunchArgv("/bin/sushibar", "12345", .default, &tail_z, &relaunch_buf);
+    try std.testing.expectEqual(@as(usize, 3), r_def.len);
+
+    // Verify ESC command delegates, >48 B / >1024 B clamp syncback, vertical scrolling, and debounced save flush.
+    const Rec = struct {
+        var changes: usize = 0;
+        var last_store: logic.PresetStore = .{};
+        fn onChange(store: logic.PresetStore, _: logic.ActiveSource) void {
+            changes += 1;
+            last_store = store;
+        }
+    };
+    Rec.changes = 0;
+    Rec.last_store = .{};
+
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+
+    presets_view.openForTest(.{}, .default, &.{}, 12345, false, .{ .on_change = &Rec.onChange });
+    defer presets_view.teardownForTest();
+    presets_view.expandSlotForTest(0);
+
+    try std.testing.expect(presets_view.argsTextVerticallyResizableForTest(0));
+    try std.testing.expect(presets_view.argsScrollFitsContentViewForTest(0));
+    try std.testing.expect(presets_view.handleCancelCommandForTest());
+    try std.testing.expect(presets_view.handleControlCancelCommandForTest());
+
+    const long_name: [logic.preset_name_max + 20]u8 = @splat('N');
+    const long_args: [logic.preset_args_max + 128]u8 = @splat('A');
+    presets_view.simulateEditorPasteForTest(0, &long_name, &long_args);
+    // Keystroke/paste save is debounced (pending) until flushed, while editor controls stay strictly synced to cap.
+    try std.testing.expect(presets_view.savePendingForTest());
+    try std.testing.expectEqual(@as(usize, 0), Rec.changes);
+    try std.testing.expectEqual(@as(usize, logic.preset_name_max), presets_view.nameFieldTextForTest(0).len);
+    try std.testing.expectEqual(@as(usize, logic.preset_args_max), presets_view.argsEditorTextForTest(0).len);
+
+    presets_view.flushPendingSave();
+    try std.testing.expect(!presets_view.savePendingForTest());
+    try std.testing.expectEqual(@as(usize, 1), Rec.changes);
+    try std.testing.expectEqual(@as(usize, logic.preset_name_max), Rec.last_store.slots[0].name.len);
+    try std.testing.expectEqual(@as(usize, logic.preset_args_max), Rec.last_store.slots[0].args.len);
+
+    // Home-expanded args cap stays consistent between `slotCanActivateForTest` and `previewTextForTest`.
+    var long_home: [240]u8 = @splat('h');
+    long_home[0] = '/';
+    presets_view.setHomeForTest(&long_home);
+    var many_tilde: [512]u8 = undefined;
+    var mt_w: std.Io.Writer = .fixed(&many_tilde);
+    for (0..36) |k| {
+        if (k > 0) try mt_w.writeByte(' ');
+        try mt_w.writeAll("~/m");
+    }
+    presets_view.setSlotTextForTest(0, "LongHome", mt_w.buffered());
+    try std.testing.expect(!presets_view.slotCanActivateForTest(0));
+    try std.testing.expectEqualStrings("Arguments too long", presets_view.previewTextForTest(0));
+
+    // Verify `proc.writeFileAtomic` round-trips and replaces cleanly without leaving a `.tmp` sibling behind.
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp_dir.dir.realPath(std.testing.io, &pbuf);
+    const base_dir = pbuf[0..base_len];
+    var fbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const fpath = try std.fmt.bufPrint(&fbuf, "{s}/sushibar.json", .{base_dir});
+    try proc.writeFileAtomic(std.testing.io, fpath, "{\"port\":12345}\n");
+    try proc.writeFileAtomic(std.testing.io, fpath, "{\"port\":18802}\n");
+    var rbuf: [64]u8 = undefined;
+    const read_back = try std.Io.Dir.cwd().readFile(std.testing.io, fpath, &rbuf);
+    try std.testing.expectEqualStrings("{\"port\":18802}\n", read_back);
+    var it = tmp_dir.dir.iterate();
+    var file_count: usize = 0;
+    while (try it.next(std.testing.io)) |_| file_count += 1;
+    try std.testing.expectEqual(@as(usize, 1), file_count);
+
+    // Verify `readServerErrTail` captures the final refusal line even when >4 KiB of startup logs precede it.
+    var err_fpath_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const err_fpath = try std.fmt.bufPrint(&err_fpath_buf, "{s}/start.err", .{base_dir});
+    var big_err: [6144]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&big_err);
+    for (0..90) |k| {
+        try bw.print("[info] startup discovery progress line {d:0>3} padding-padding-padding\n", .{k});
+    }
+    try bw.writeAll("error: unknown flag --bogus-tail\n");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = err_fpath, .data = bw.buffered() });
+    var tail_buf: [4096]u8 = undefined;
+    const tail = readServerErrTail(std.testing.io, err_fpath, &tail_buf);
+    var fail_note_buf: [poller.note_cap]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Port 12345: error: unknown flag --bogus-tail",
+        logic.startedFailureNote(&fail_note_buf, .{ .pid = 99, .port = 12345, .answered = false }, .{ .code = 2 }, tail),
+    );
 }
 
 test "objc: comptime sel and class caches stay distinct across names" {

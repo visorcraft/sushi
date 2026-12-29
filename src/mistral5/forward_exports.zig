@@ -20,6 +20,7 @@ const policy_exports = @import("forward_host_policy_exports.zig");
 
 const m5_model = @import("mistral5_model.zig");
 const m5_fwd = @import("mistral5_forward.zig");
+const m5_macro = @import("mistral5_macro.zig");
 const m5_mtp = @import("mistral5_mtp.zig");
 const m5_offload = @import("mistral5_offload.zig");
 const m5_load = @import("mistral5_load.zig");
@@ -168,6 +169,9 @@ pub const fns = struct {
     pub fn modelGreedyVerifyEligible(op: *const ModelOpaque, ctx: *const ForwardCtx, masked: bool, n: usize) bool {
         return asModelConst(op).greedyVerifyEligible(ctx, masked, n);
     }
+    pub fn modelLoraInfo(op: *const ModelOpaque) types.LoraRuntimeInfo {
+        return asModelConst(op).lora_info;
+    }
     pub fn modelEnsureOffload(op: *ModelOpaque, r: *Request) anyerror!void {
         return asModel(op).ensureOffload(r);
     }
@@ -184,6 +188,12 @@ pub const fns = struct {
     }
     pub fn modelForwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids: Arr) anyerror!Arr {
         return m5_model.forwardTrunk(xfm, ctx, ids);
+    }
+    pub fn modelMacroPrefillChunkMax(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
+        return m5_macro.chunkMaxFor(xfm, ctx, base_step);
+    }
+    pub fn modelForwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) anyerror!void {
+        return m5_macro.forwardTrunkIds(xfm, ctx, ids);
     }
     pub fn modelForwardVerifyGreedy(op: *ModelOpaque, r: *Request, ids: []const u32, suppress: ?Arr) anyerror!Arr {
         return asModel(op).forwardVerifyGreedy(r, ids, suppress);

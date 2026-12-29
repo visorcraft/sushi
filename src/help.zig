@@ -194,6 +194,11 @@ const shared =
     \\                        reverts to the fixed windowed controller,
     \\                        cap 3). A --mtp-min-depth above that default
     \\                        lifts it. Each machine finds its own range.
+    \\  --mtp-lookup-max-depth <n>
+    \\                      Most tokens a prompt-lookup copy round drafts,
+    \\                      1..8 (default: follows --mtp-max-depth). Lets a
+    \\                      copied passage verify wider than the neural MTP
+    \\                      depth while the MTP head stays shallow.
     \\  --max-mtp-ctx <n>   Keep MTP speculative decoding OFF past <n>
     \\                        context tokens (default: 0 = no ceiling).
     \\                        A verify row is BYTES, so on a long-context
@@ -230,6 +235,9 @@ const shared =
     \\                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
     \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
     \\                      strictest, 0.98 balanced, 0.95 faster).
+    \\  --lora <dir>        Supported Cooler models only: load a non-recurrent LoRA
+    \\                      adapter directory (adapter_config.json + adapter.safetensors).
+    \\                      Cannot be combined with --loop.
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8 — symmetric INT8 (group_size=16, FP16 scales);
     \\                          default on every model but DeepSeek-V4.1, where
@@ -430,8 +438,8 @@ const shared =
     \\                        world-readable). An unset or empty VAR exits
     \\                        with an error rather than start open.
     \\  --admin-key <token> Require this key on admin, settings, model-control,
-    \\                        and download routes from non-loopback peers
-    \\                        while keeping inference keyless (unless
+    \\                        and download routes from every peer (including
+    \\                        loopback) while keeping inference keyless (unless
     \\                        --api-key is also set). Also unlocks remote
     \\                        downloads. An empty key is refused.
     \\  --admin-key-env <VAR>

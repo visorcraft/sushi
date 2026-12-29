@@ -17,6 +17,7 @@ pub const tests = .{
     @import("mistral5_mxfp4_nax.zig"),
     @import("mistral5_model.zig"),
     @import("mistral5_forward.zig"),
+    @import("mistral5_macro.zig"),
     @import("mistral5_mtp.zig"),
     @import("mistral5_drafter.zig"),
     @import("mistral5_sched.zig"),
@@ -31,6 +32,7 @@ pub const tests = .{
 pub const host_tests = .{
     @import("mistral5_batch_test.zig"),
     @import("mistral5_load.zig"),
+    @import("mistral5_lora.zig"),
     @import("mistral5_pack_load_test.zig"),
     @import("mistral5_config.zig"),
     @import("mistral5_chat.zig"),

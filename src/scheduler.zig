@@ -152,6 +152,7 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
         .facts = slot.facts,
         .vision_key = slot.vision_key,
         .cache_key = slot.cache_key,
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .media_start = slot.media_start,
         .has_tools = slot.has_tools,
         .has_mongrel_kv = slot.mongrel_kv != null,
@@ -264,6 +265,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .deferred_media = slot.deferred_media,
         .vision_key = slot.vision_key,
         .mongrel_kv = slot.mongrel_kv,
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .media_start = slot.media_start,
         .media_chain = slot.media_chain,
         .ring_cps = &slot.ring_cps,
@@ -454,9 +456,13 @@ const PrefillBridge = struct {
         Scheduler_publishDiskStats(@ptrCast(@alignCast(sch_raw)));
     }
     fn skippedMediaAll(deferred_raw: *anyopaque, consumed: usize) ?usize {
-        const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
+        const d: *vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         const skip = vision_queue.skippedMedia(d.blocks, consumed);
-        return if (skip.blocks >= d.blocks.len) skip.rows else null;
+        if (skip.blocks >= d.blocks.len) {
+            d.releaseDecoded();
+            return skip.rows;
+        }
+        return null;
     }
     fn freeVisionArray(ve: mlx.mlx_array) void {
         vision_queue.freeVisionArray(ve);
@@ -471,7 +477,7 @@ const PrefillBridge = struct {
     ) anyerror!void {
         const m: *vision_queue.MediaEncode = @ptrCast(@alignCast(media));
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
-        const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
+        const d: *vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         m.* = try vision_queue.MediaEncode.begin(sch, model, d, consumed, .{ .cancel = cancel });
     }
     fn admitStaticLedger(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque) anyerror!void {
@@ -566,6 +572,9 @@ const PrefillBridge = struct {
     fn hasActiveDecoders(sch_raw: *SchedOpaque) bool {
         return Scheduler_hasActiveDecoders(@ptrCast(@alignCast(sch_raw)));
     }
+    fn activeDecoderCount(sch_raw: *SchedOpaque) u32 {
+        return Scheduler_activeDecoderCount(@ptrCast(@alignCast(sch_raw)));
+    }
     fn thoughtGrid(slot_raw: *SlotOpaque, gen: *const Generator) ?u32 {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.thoughtGrid(s, gen);
@@ -604,6 +613,7 @@ pub const prefill_hooks: prefill_driver.PrefillHooks = .{
     .growth_commit_at = PrefillBridge.growthCommitAt,
     .adaptive_chunk_width_for = PrefillBridge.adaptiveChunkWidthFor,
     .has_active_decoders = PrefillBridge.hasActiveDecoders,
+    .active_decoders = PrefillBridge.activeDecoderCount,
     .thought_grid = PrefillBridge.thoughtGrid,
     .arm_arch_thought_point = PrefillBridge.armArchThoughtPoint,
     .arm_arch_decode_end_point = PrefillBridge.armArchDecodeEndPoint,
@@ -633,6 +643,9 @@ fn Scheduler_ranOther(sch: *Scheduler) void {
 }
 fn Scheduler_hasActiveDecoders(sch: *Scheduler) bool {
     return hasActiveDecoders(sch);
+}
+fn Scheduler_activeDecoderCount(sch: *Scheduler) u32 {
+    return queue_ops_mod.activeDecoderCount(sch);
 }
 
 pub fn finalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: FinalizeMode) void {

@@ -149,6 +149,7 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
         .prefill_driver_started = pref_driver_started,
         .prefill_hot_matched = pref_hot_matched,
         .skip_prefix_cache = skip_pc,
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .restored_disk = slot.restored_disk,
         .top_logprobs = slot.top_logprobs,
         .error_code = &slot.error_code,
@@ -196,6 +197,8 @@ pub fn slotViewConst(slot: *const Slot) SlotConstView {
         .has_deferred_media = slot.deferred_media != null,
         .prefill_driver_started = pref_driver_started,
         .prefill_hot_matched = pref_hot_matched,
+        .skip_prefix_cache = slot.skipPrefixCache(),
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .restored_disk = slot.restored_disk,
         .top_logprobs = slot.top_logprobs,
         .cancelled = &slot.cancelled,
@@ -222,11 +225,32 @@ fn tagOfModel(xfm: *const Trunk) ?Tag {
 /// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (the arch's own eligibility,
 /// `packedPrefillEligible`); false for archs that declare none. Read by the inference loop's group formation.
 pub fn packedPrefillEligible(slot: *const Slot) bool {
-    if (slot.mongrel_kv != null) return false;
-    const tag = tagOfSlot(slot) orelse return false;
-    const f = vtable.get(tag).sched.packed_prefill_eligible orelse return false;
-    const view = slotViewConst(slot);
-    return f(view.toOpaqueConst());
+    return packedPrefillTokens(slot) != null;
+}
+
+/// Pure estimate helper behind `packedPrefillTokens`: defaults `estimate` to `full_prompt.len -| cached_tokens`,
+/// passes `&estimate` via `packed_tokens_hint`, and returns the (possibly narrowed) estimate when `eligibleFn` accepts.
+pub fn packedPrefillTokensWith(
+    slot: *const Slot,
+    comptime eligibleFn: fn (*const sched_types.SlotConstView) bool,
+) ?usize {
+    if (slot.mongrel_kv != null) return null;
+    var view = slotViewConst(slot);
+    var estimate = view.full_prompt.len -| view.cached_tokens;
+    view.packed_tokens_hint = &estimate;
+    return if (eligibleFn(&view)) estimate else null;
+}
+
+/// Estimated uncached width for recruitment. Only PackedGroup.arrive, after
+/// prefix lookup, can admit the actual chunk and tail against both limits.
+pub fn packedPrefillTokens(slot: *const Slot) ?usize {
+    if (slot.mongrel_kv != null) return null;
+    const tag = tagOfSlot(slot) orelse return null;
+    const f = vtable.get(tag).sched.packed_prefill_eligible orelse return null;
+    var view = slotViewConst(slot);
+    var estimate = view.full_prompt.len -| view.cached_tokens;
+    view.packed_tokens_hint = &estimate;
+    return if (f(view.toOpaqueConst())) estimate else null;
 }
 
 /// Maximum total tokens one packed prefill group may pack for `xfm` without exceeding Cooler's wide arena / ids cap.

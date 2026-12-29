@@ -169,6 +169,7 @@ test "releaseRequestState on an already-ended slot leaves the ledger's parked li
     var model: model_registry_mod.LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
+    model.vision_encoder = null;
     model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer model.prefix_cache.?.deinit();
 
@@ -1885,7 +1886,7 @@ test "MediaEncode.begin returns initialized handle by value and end releases cle
     };
     const images = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 1, .height = 1 }};
     const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 1 }};
-    const dm: vision_queue.DeferredMedia = .{
+    var dm: vision_queue.DeferredMedia = .{
         .allocator = allocator,
         .images = &images,
         .videos = &.{},

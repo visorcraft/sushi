@@ -108,7 +108,7 @@ pub const gathered_span: c_int = 32;
 /// The widest chunk a forward takes, in spans at the gathered span.
 const max_spans = hy4_config.widest_chunk / gathered_span;
 
-pub const Verify = struct { mark: ?Mark = null, ids: [16]u32, n: usize };
+pub const Verify = struct { mark: ?Mark = null, ids: [hy4_config.burst_verify_rows_max]u32, n: usize };
 
 pub const Request = struct {
     gpa: ?std.mem.Allocator = null,
@@ -462,6 +462,8 @@ pub const Model = struct {
     logits_fixed: [2]?Arr = .{ null, null },
     /// The rows the logits blocks hold: a verify block's, or a joined tick's where the load joins wider ones.
     logits_rows: c_int = fwd.verify_rows_max,
+    /// Active solo verify / journal row capacity (`64` on resident single-node NAX GPU with DFly2.1; `8` otherwise).
+    verify_rows_cap: u32 = hy4_config.verify_rows_max,
     /// A planned load's forward input (`idsInput`): [1, `ids_rows`] u32, written in place by the host. Made with the
     /// plans.
     ids_fixed: ?Arr = null,
@@ -519,6 +521,10 @@ pub const Model = struct {
         };
     }
 
+    pub fn journalRowsCap(self: *const Model) c_int {
+        return @intCast(@max(self.verify_rows_cap, hy4_config.verify_rows_max));
+    }
+
     pub fn kvEnv(self: *const Model) hy4_kv.KvEnv {
         return .{
             .gpa = self.gpa,
@@ -528,6 +534,7 @@ pub const Model = struct {
             .head_mix = self.head_mix,
             .keep_hidden = self.keep_hidden,
             .token_map = self.token_map,
+            .journal_rows_cap = self.journalRowsCap(),
         };
     }
 
@@ -1038,6 +1045,10 @@ pub const Model = struct {
         const req_ = self.req();
         const t: c_int = @intCast(ids.len);
         const p0: c_int = @intCast(req_.pos);
+        if (self.kvEnv().journals(t)) {
+            req_.picks_held = @splat(0);
+            req_.picks_cut = @splat(0);
+        }
         // A layer's rows are appended as it runs, so a forward that fails leaves no dangling ahead prefetch.
         errdefer self.dropAhead();
         // Short passes need one compressed id, one live flag and two hash layouts per row.
@@ -1506,6 +1517,49 @@ pub const Model = struct {
         return true;
     }
 
+    /// Live Engram host RAM (`RowCache` + packed resident `ScaleBuf`) for static-ledger headroom reconciliation.
+    pub fn liveEngramHostBytes(self: *const Model) u64 {
+        var total: u64 = 0;
+        for (self.engram_store) |*e| {
+            if (e.disk) |*d| {
+                if (d.cache) |cache| {
+                    total +|= engram_mod.RowCache.bytesFor(cache.keys.len, cache.wl, cache.sl);
+                }
+                total +|= d.residentScaleBytes();
+            }
+        }
+        return total;
+    }
+
+    /// Adopts a carried multi-span layer-major Engram prefetch matching `(at, pf_ids, eff_span)`, or drops
+    /// any stale carried prefetch and launches a fresh priority layer-major prefetch across all `K` chunks.
+    pub fn adoptOrStartEngramPrefetchMacro(
+        self: *Model,
+        at: usize,
+        pf_ids: []const u32,
+        total: usize,
+        span: usize,
+    ) ?*engram_mod.Prefetch {
+        if (total == 0 or span == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        if (self.tap != null or self.tp_shard != null or tp_mod.on()) {
+            self.dropAhead();
+            return null;
+        }
+        const eff_span = @min(total, span);
+        if (self.engram_ahead) |pf| if (!pf.isSharded() and pf.matchesSpan(at, pf_ids, eff_span)) {
+            self.engram_ahead = null;
+            self.engram_ahead_used += 1;
+            return pf;
+        };
+        self.dropAhead();
+        var tables_buf: [16]*const engram_mod.Table = undefined;
+        const mods = self.collectDiskEngramTables(&tables_buf) orelse return null;
+        const cols = self.hash.?.cols();
+        if (allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids }};
+        return engram_mod.Prefetch.startLayerMajor(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, eff_span, true) catch null;
+    }
+
     pub fn startEngramPrefetch(self: *Model, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
         return self.startEngramPrefetchAt(0, pf_ids, total);
     }
@@ -1593,7 +1647,7 @@ pub const Model = struct {
     /// span read), in one batch with the forward's `logits` when it reads any: a graph keeps the chunk's inputs alive
     /// until something reads it, and the state is billed as its arrays alone (`hy4_ledger.stateBytes`). A submit, not a
     /// wait: the caller's read of the logits is the forward's one.
-    fn submitState(self: *Model, logits: ?Arr) !void {
+    pub fn submitState(self: *Model, logits: ?Arr) !void {
         const req_ = self.req();
         var pending: [1 + max_layers * hy4_kv.max_state_arrays]Arr = undefined;
         var n: usize = 0;
@@ -1712,7 +1766,7 @@ pub const Model = struct {
         return self.engramRowsAfterWithPf(self.gpa, history, ids, null);
     }
 
-    fn engramRowsAfterWithPf(self: *Model, temp: std.mem.Allocator, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
+    pub fn engramRowsAfterWithPf(self: *Model, temp: std.mem.Allocator, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
         const hash = self.hash orelse return null;
         const env = self.kvEnv();
         const cols = hash.cols();
@@ -1774,7 +1828,7 @@ pub const Model = struct {
                     const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, cut, rows), L.indexer.?.query);
                     break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, cut, rows), all, ig, p0 + cut, n);
                 } else try fwd.recalledAt(o, try o.slice(x, 0, cut, rows), try o.slice(p.q_resid, 0, cut, rows), all, L.indexer.?, ig, p0 + cut, n);
-                if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
+                if (self.keep_hidden) try hy4_kv.keepPicks(env, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
                 keys.rows = sel.rows;
                 mask = sel.keep;
             }
@@ -1798,7 +1852,8 @@ pub const Model = struct {
                     const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0 + cut, r1), iw.query);
                     break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0 + cut, r1), all, ig, thr, n);
                 } else try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
-                if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(n - p0));
+                const do_journal = env.journals(n - p0);
+                if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, cut, last == n, do_journal);
                 const flat = try o.reshape(sel.rows, &.{(rows - cut) * fwd.selectedWidth(sel.rows)});
                 return fwd.attendStraddleGated(o, sin, qs, cut, try hy4_kv.latentRange(kv, o, &keys, 0, thr), try o.slice(keys.k_pe.?, 0, 0, thr), at, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
             }
@@ -1808,7 +1863,8 @@ pub const Model = struct {
                 const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0, r1), iw.query);
                 break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0, r1), all, ig, at, n);
             } else try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
-            if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, env.journals(n - p0));
+            const do_journal = env.journals(n - p0);
+            if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, 0, last == n, do_journal);
             if (direct_layer) {
                 const dk: hy4_chain.DirectKeys = .{
                     .c = keys.c.?,
@@ -1894,17 +1950,19 @@ pub const Model = struct {
             const thr = ig.group_topk * ig.ratio;
             const all = pooled orelse return fwd.attendCoreGated(o, sin, qs, .{ .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, last), .p0 = at, .window = 0 } }, L.attn, L.geometry, tap);
             if (last <= thr) return fwd.attendCoreGated(o, sin, qs, .{ .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, last), .p0 = at, .window = 0 } }, L.attn, L.geometry, tap);
+            const env = self.kvEnv();
+            const do_journal = env.journals(n - p0);
             if (at < thr) {
                 const cut = thr - at;
                 const sel = try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
-                if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, false);
+                if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, cut, last == n, do_journal);
                 return fwd.attendCoreGated(o, sin, qs, .{ .straddle = .{ .cut = cut, .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, thr), .p0 = at, .window = 0 }, .picks = .{ .keys = ck, .rows = sel.rows, .keep = sel.keep } } }, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)
                 try fwd.recalledPrepared(o, sin.index.?, r0, r1, api.getShape(all)[0], ig, at, n)
             else
                 try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
-            if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, false);
+            if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, 0, last == n, do_journal);
             return fwd.attendCoreGated(o, sin, qs, .{ .picks = .{ .keys = ck, .rows = sel.rows, .keep = sel.keep } }, L.attn, L.geometry, tap);
         }
         const w: c_int = @intCast(self.config.window);
@@ -2151,6 +2209,10 @@ pub const Model = struct {
         defer exact.end();
         const front = try self.layerFrontWith(l, hs, pre, rows, t, n, p0, null, engram_pf);
         defer front.deinit();
+        return self.finishLayer(l, front, ahead);
+    }
+
+    pub fn finishLayer(self: *Model, l: usize, front: Front, ahead: bool) !Passed {
         const c = self.config;
         const next: ?fwd.NextMix = if (ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = @intCast(c.hc_mult), .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
         const fy = try hy4_moe.ffnFor(self.moeCtx(), l, front.x, .{ .h = front.mid, .post = front.post, .next = next });
@@ -2209,6 +2271,18 @@ pub const Model = struct {
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
     }
 
+    pub const PackedAttn = struct {
+        y: Arr = api.none,
+        unnormed: bool = false,
+
+        pub fn deinit(self: *PackedAttn) void {
+            if (self.y.ctx != null) {
+                api.free(self.y);
+                self.y = api.none;
+            }
+        }
+    };
+
     pub const FrontIn = struct {
         h: Arr,
         post_a: Arr,
@@ -2220,7 +2294,7 @@ pub const Model = struct {
         gated: ?*Arr = null,
     };
 
-    const AttnMode = enum { sync, async_tp_local };
+    const AttnMode = enum { sync, async_tp_local, packed_wide };
 
     const EngramSlice = struct {
         table_rows: Arr,
@@ -2254,6 +2328,17 @@ pub const Model = struct {
     /// `layerFront` with `pre`, the attention mix and norm of `hs` the layer before ran (no Engram delta between).
     pub fn layerFrontWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch) !Front {
         return self.layerFrontWithChunk(l, hs, pre, rows, t, n, p0, joined, engram_pf, @intCast(p0), 0, true);
+    }
+
+    /// Runs Phases 1 and 2 (attention + `W_o`) for one segment of a packed wide prefill, returning only
+    /// `[t, D]` `y` (`unnormed == true` when `post_proj_norm` is deferred for one whole-batch `expandNormMixNorm`,
+    /// false when already post-normed to f32). Avoids per-request `[t, HC, D]` expansion and 3-way front concats.
+    pub fn layerAttnPacked(self: *Model, l: usize, hs: Arr, pre: fwd.Mixed, t: c_int, n: c_int, p0: c_int) !PackedAttn {
+        var attn = try self.layerAttnPhase(l, hs, pre, null, t, n, p0, null, null, @intCast(p0), 0, .packed_wide, null, true);
+        defer attn.deinit();
+        const y = attn.y;
+        attn.y = api.none;
+        return .{ .y = y, .unnormed = attn.fuse_o_norm };
     }
 
     /// `layerFrontWith` with explicit Engram prefetch grid position `pf_at`, multi-span chunk index
@@ -2487,7 +2572,7 @@ pub const Model = struct {
                     hw_pre = try attn_held.own(try o.result(th.hw));
                     break :blk_th th.keys;
                 } else try fwd.tokenKeys(&o, xx, iw, ig);
-                try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
+                try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null, env.journal_rows_cap);
                 if (need_recall) pooled = try attn_held.slice(st.sparse.pooled.?.buf(0), 0, 0, @intCast(st.sparse.pooled.?.used));
             }
             if (joined) |j| {
@@ -2560,7 +2645,7 @@ pub const Model = struct {
             defer o.deinit();
             in.gate = if (joined) |j| j.gate else try attn_held.own(try o.result(try fwd.linearSpans(&o, x_bf orelse x, L.attn.gate, span)));
             in.kv_b32 = if (t > 1 and !fwd.absorbServes(self.s, L.attn.kv_b, L.geometry, t) and !((core_keys != null or direct_layer) and fwd.coreAbsorbServes(self.s, L.attn.kv_b, L.geometry, t))) try attn_held.own(try o.result(try o.cast(L.attn.kv_b, .float32))) else null;
-            in.whole = mode == .sync and t <= span;
+            in.whole = (mode == .sync or mode == .packed_wide) and t <= span;
             in.index = null;
             in.hw_pre = hw_pre;
             in.hold = if (joined) |j| j.gated else null;
@@ -2587,7 +2672,7 @@ pub const Model = struct {
             defer o.deinit();
             if (tp_mod.on()) {
                 if (api.streamIsGpu(self.s)) in.o_left = &o_left;
-            } else if (fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) {
+            } else if (mode == .sync and fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) {
                 in.o_left = &o_left;
             }
         }
@@ -2804,6 +2889,7 @@ pub const Model = struct {
             const y_f32 = try o.zeros(&.{ 1, d }, .float32);
             const y_bf16 = try o.zeros(&.{ 1, d }, .bfloat16);
             _ = try fwd.mixNorm(&o, h, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
+            _ = try fwd.expand(&o, h, post, y_f32);
             _ = try fwd.expandWhole(&o, h, post, y_f32, .normed, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             _ = try fwd.expandNormMixNorm(&o, h, post, y_bf16, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             _ = try fwd.expandNormMixNorm(&o, h, post, y_f32, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);

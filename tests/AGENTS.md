@@ -84,6 +84,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_doc_links.sh` | herm | Every `tests/<file>` path in docs, AGENTS.md, README, CONTRIBUTING, src, .github and this file exists; `docs/source-map.md` File column exists. |
 | `tests/test_no_local_paths.sh` | herm | No tracked file names a development machine's directories. |
 | `tests/test_private_cache.sh` | herm | No script boots a server on the real `~/.sushi/kv-cache`. |
+| `tests/test_air_equiv_gate.sh` | herm | The AIR gate finds the installed generator relative to its manifest from a different working directory. |
 | `tests/test_shell_guards.py` | herm | `tests/shell_guards.py` catches each pipefail early-exit reader form and passes near misses. |
 | `tests/test_gpu_lock.sh` | herm | `scripts/gpu-lock.sh`: acquire, wait, FIFO queue, dead holder/waiter freed, `run` releases on exit and SIGTERM. |
 | `tests/test_lint.sh` | herm | `scripts/lint/`: a red probe per rule, the allowlist, a stale entry, the real tree. Compile only. |
@@ -138,11 +139,12 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_metrics_enable.sh` | host | `--no-metrics` then `POST /metrics/enable`: 503 before, foreign Origin refused, counters after. |
 | `tests/test_prefix_cache_admin.sh` | host | Prefix-cache admin API and settings API on a private HOME and cache root. |
 | `tests/test_memory_bill.sh` | host | `sushi memory-bill <pack>` dry-load breakdown: flags, refusals, dense and static-bill fixtures, `--json`. |
+| `tests/test_lora_http.py` | host | `--lora <dir>` CLI refusals, PEFT `memory-bill --lora --json` byte accounting, and optional live HTTP `/v1/chat/completions`. |
 | `tests/test_repack_stamp.sh` | host | `sushi repack --pack-revision` stamps shards; refuses symlinks and empty patterns before writing. |
 | `tests/test_pack_update.sh` | host | Pack-revision update notice in `sushi list` against a stub Hugging Face. |
 | `tests/test_pull_integrity.sh` | host | `sushi pull` keeps a file only when its content matches the listing (`tests/hf_stub.py`). |
 | `tests/test_partial_download.sh` | host | An interrupted pull resumes; a dir with only `config.json` is not a present model. |
-| `tests/test_downloads.sh` | host | Downloads API on a headless server: offline list, stub HF list, download, cancel, resume. |
+| `tests/test_downloads.sh` | host | Downloads API on a headless server: offline list, stub HF list, download, cancel, resume, loop adapter cleanup and retry. |
 | `tests/test_self_update.sh` | host | Self-update end to end against a local release server (`SUSHI_UPDATE_API`). |
 | `tests/test_run_quiet.sh` | host | `sushi run` (REPL) prints no `[discovery] skip` lines. |
 | `tests/test_sushibar.sh` | host | Menu bar app: refusals, no MLX link, start/stop of its own server, foreign-server confirm path, update notice. |

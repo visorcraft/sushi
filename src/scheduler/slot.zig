@@ -577,6 +577,8 @@ pub const SubmitParams = struct {
     cache_key: u64 = 0,
     /// Client supplied token ids directly: never respelled by `respellPrompt`.
     keep_ids: bool = false,
+    /// Per-request prefix-cache policy (`X-Sushi-Prefix-Cache` / `"cache_prompt"`).
+    prefix_cache_mode: prefix_policy.PrefixCacheMode = .read_write,
     /// Interleaved M-RoPE table + decode delta; `mrope_pos` ownership transfers to slot.
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
@@ -668,6 +670,8 @@ pub const Slot = struct {
     cache_key: u64 = 0,
     /// Staged MongrelKV page request owned by the slot and freed in `deinit`.
     mongrel_kv: ?*mongrelkv.PreparedRequest = null,
+    /// True when the request asked not to persist its KV/SSM state (`read-only`, `bypass`, or MongrelKV).
+    no_store_prefix_cache: bool = false,
     /// Hot-cache entry restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     /// True when `restored_entry` was restored whole so reservation covers `e.tokens.len`.
@@ -821,7 +825,7 @@ pub const Slot = struct {
             h.update(&mk.staged.isolation_salt);
             break :blk h.final();
         } else params.cache_key;
-
+        const cache_mode = params.prefix_cache_mode;
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -836,6 +840,7 @@ pub const Slot = struct {
             .vision_key = params.vision_key,
             .cache_key = effective_cache_key,
             .mongrel_kv = params.mongrel_kv,
+            .no_store_prefix_cache = has_mongrel_kv or (cache_mode != .read_write),
             .may_continue = if (has_mongrel_kv) false else params.may_continue,
             .continuation_of = params.continuation_of,
             .media_start = media_start,
@@ -864,7 +869,7 @@ pub const Slot = struct {
                 .drafter_block_size = params.drafter_block_size,
                 .mtp_depth = params.mtp_depth,
             },
-            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = has_mongrel_kv } },
+            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = has_mongrel_kv or (cache_mode == .bypass) } },
             .cached_tokens = params.cached_tokens,
             .state = .pending_prefill,
             .out_mu = .init,

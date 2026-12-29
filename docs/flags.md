@@ -22,7 +22,7 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | `--fast-model <id>` | primary model | Optional model ID for background tasks (e.g. agent context compaction); autoloads only if RAM headroom fits without evicting the primary model. Pins `server.board.fast_model`. | keep |
 | `--api-key <token>` | none (non-empty) | Require auth on every request except `/health` (loopback exempt unless `--api-key-strict`). Empty value refused. | keep |
 | `--api-key-env <VAR>` | none | Read `--api-key` from env var `VAR` so argv does not expose it; unset/empty `VAR` refuses startup. | keep |
-| `--admin-key <token>` | none (non-empty) | Require auth on admin, settings, model-control, and download routes from non-loopback peers (unlocks remote downloads) while keeping inference keyless unless `--api-key` is set. Empty value refused. | keep |
+| `--admin-key <token>` | none (non-empty) | Require auth on admin, settings, model-control, and download routes from every peer including loopback (also unlocks remote downloads) while keeping inference keyless unless `--api-key` is set. Empty value refused. | keep |
 | `--admin-key-env <VAR>` | none | Read `--admin-key` from env var `VAR`; unset/empty `VAR` refuses startup. | keep |
 | `--api-key-strict` | off | Require the key from loopback too. Refused at startup unless `--api-key`, `--api-key-env`, `--admin-key`, or `--admin-key-env` is set. | keep |
 | `--no-metrics` | off (metrics on) | Disable `GET /metrics` and `/metrics.json` (`POST /metrics/enable` re-enables at runtime). | keep |
@@ -81,8 +81,9 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
 | `--mtp` / `--no-mtp` | arch-dependent | Force native MTP / speculative head on or off (conflict if both given). On by default for Qwen4, DeepSeek-V4.1 (DSpark), Mistral 5 (native MTP), and Hy4.1-Flash (DFly2.1). Streamed packs that cannot serve their head refuse `--mtp`. Pins `<model>.mtp`. | keep |
-| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, Hy4.1-Flash `7`, DSv4.1 `dspark.block`). Must be `<= --mtp-max-depth`. | keep |
+| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, Hy4.1-Flash `7`, DSv4.1 `dspark.block`). Must be `<= --mtp-max-depth` and `<= --mtp-lookup-max-depth`. | keep |
 | `--mtp-max-depth <n>` | adaptive (`1..8`) | Maximum tokens drafted per MTP round (EV planner up to `8` on eligible M5 NAX, else `6`; `SUSHI_MTP_ADAPTIVE=0` caps at `3`). Subject to the same arch `mtpDepthCap`. | keep |
+| `--mtp-lookup-max-depth <n>` | follows `--mtp-max-depth` (`1..8`) | Maximum tokens drafted by a prompt-lookup copy round on autoregressive MTP (`qwen4`), independent of `--mtp-max-depth`. Strong copy matches (`suffix >= 32`) draft up to `min(mtpLookupDraftCap, n)`; weaker matches stay at `--mtp-max-depth`. Must be `>= --mtp-min-depth`. | keep |
 | `--max-mtp-ctx <n>` | `0` (no ceiling) | Disable MTP speculative decoding past `n` context tokens (inclusive; outranks request `enable_mtp: true`). | owner call |
 | `--no-mtp-lookup` | off (lookup on) | Disable prompt-lookup drafts inside MTP rounds. | cut |
 
@@ -117,6 +118,14 @@ Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepS
 | `--loopcd-omega <w>` | manifest or `0.25` (Qwen4) / `0.15` (DSv4.1); `0` disables (`0..4`) | LoopCD-Hidden extrapolation weight applied at the final pass on thinking rows; requires `--loop` and depth `>= 2`. Pins `<model>.loop_cd_omega`. | keep |
 | `--loopcd-ref <prev\|first>` | `prev` | LoopCD-Hidden reference pass: `prev` (`T - 2`) or `first` (`0`). Requires `--loop`. Pins `<model>.loop_cd_ref`. | keep |
 | `--loop-exit-cos <c>` | `1` (`0.95..1`, `<= 3` decimals) | Token-level adaptive early-exit cosine threshold (`1` = off) on `supports_loop_exit` architectures (DeepSeek-V4.1 on Cooler at depth `>= 3`). Outranks `SUSHI_LOOP_EXIT_COS` and pins `<model>.loop_exit_cos`. | keep |
+
+## LoRA adapters
+
+Runtime non-recurrent (`T=1`) LoRA serving on Sushi Cooler (`supports_lora`: Qwen4 and Mistral 5); refused with `--loop*` flags and on unsupported architectures (`src/lora_spec.zig`, `src/lora_adapter.zig`, `src/lora_rt.zig`).
+
+| Flag | Default / range | Effect & settings twin | Status |
+|---|---|---|---|
+| `--lora <dir>` | off | Load a LoRA adapter directory (`adapter_config.json` + `adapter.safetensors`, `adapters.safetensors`, or PEFT `adapter_model.safetensors`). Isolates prefix-cache and static-bill plan keys by adapter digest. | keep |
 
 ## Tensor parallelism & adaptive serving
 
@@ -220,7 +229,7 @@ Pair-major in-place rewrite and pack-revision stamping (zero downloads; [pack-fo
 
 Offline dry-load memory breakdown from `config.json`, safetensors headers, and optional cached `.plan.bin` without waking the GPU (`src/memory_bill.zig`, `src/settings_schema.zig`; exits `0` on fit, `1` on refusal; tested by [test_memory_bill.sh](../tests/test_memory_bill.sh)).
 
-- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-dynamic` / `--no-vision-dynamic`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`.
+- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-dynamic` / `--no-vision-dynamic`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--lora <dir>`, `--qwen-gdn`.
 - **`--plan-envelope <path>`:** read a specific checksum-verified `.plan.bin` D97 arena envelope instead of auto-discovering from the pipeline cache.
 - **`--json`:** emit machine-readable JSON instead of the text breakdown.
 
@@ -243,7 +252,7 @@ Teacher fixture capture and KLD/top-1/NLL comparison (`src/kld.zig`; see [qualit
 | `--think` / `--no-think` | off | Score with thinking on or off (passed to both chat template and `ForwardCtx.enable_thinking`). |
 | `--no-logits` | off | `capture` only: omit `logits.f32` while recording NLL, PPL, entropy, and tokens. |
 | `--ctx-size`, `--kv-quant`, `--qwen-gdn`, `--drop-expert`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch`, `--expert-pick-tolerance`, `--expert-cache-bias`, `--wired`, `--wired-margin-gib`, `--mtp` / `--no-mtp` | serve equivalents (`--kv-quant` defaults dense BF16; `--no-mtp` default) | Mirror serve flags; lossy flags (`--drop-expert`, `--expert-pick-tolerance`, `--expert-cache-bias`) are refused on `capture`. |
-| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
+| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--lora <dir>`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
 | `--loop-sweep <spec>` | none (repeatable) | Load once and evaluate comma-separated loop arms (or `@<file>`) in-place (`stock` or `[label:]d=<1..8>[:w=<0..4>][:ref=<first\|prev>][:exit=<0.95..1>][:think=<0\|1>]`). Mutually exclusive with `--layer-major`, `--no-loop`, and individual `--loop-depth`/`--loopcd-*`/`--loop-exit-cos`. |
 | `--layer-major` | off | Native GLM BF16 teacher or streamed/resident calibration capture (`--tokens 1`, resumable). |
 | `--batch-windows <n>`, `--imatrix-windows <n>`, `--pause-file <path>`, `--no-head-rows` | auto (`<= 32`), all, none, off | Layer-major capture controls (refused without `--layer-major`; `--no-head-rows` refused on `compare`). |

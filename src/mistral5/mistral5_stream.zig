@@ -399,12 +399,19 @@ pub const Pair1SlotBank = struct {
 };
 
 fn remapPair1Wave(ids: []const u32, experts: []const LocalExpertId, mapping: []const i32, slots: u16, out: []u32) void {
+    _ = remapPair1WaveCount(ids, experts, mapping, slots, out);
+}
+
+fn remapPair1WaveCount(ids: []const u32, experts: []const LocalExpertId, mapping: []const i32, slots: u16, out: []u32) usize {
     var local: [512]CacheSlotId = @splat(.inactive);
     for (experts) |e| local[e.index()] = CacheSlotId.fromCacheMapping(mapping[e.index()]);
+    var matched: usize = 0;
     for (ids, out) |raw_e, *dst| {
         const slot: CacheSlotId = if (raw_e < mapping.len) local[raw_e] else .inactive;
+        if (slot != .inactive) matched += 1;
         dst.* = slot.toGpuU32(slots);
     }
+    return matched;
 }
 
 const SlotBank = union(LayoutKind) {
@@ -487,6 +494,22 @@ fn readU32Le(bytes: []const u8, idx: usize) u32 {
     return std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little);
 }
 
+const mode2_fast_lut: [256]u32 = blk: {
+    @setEvalBranchQuota(4000);
+    var tbl: [256]u32 = undefined;
+    for (0..256) |b| {
+        const c0: u32 = @intCast(b & 3);
+        const c1: u32 = @intCast((b >> 2) & 3);
+        const c2: u32 = @intCast((b >> 4) & 3);
+        const c3: u32 = @intCast(b >> 6);
+        tbl[b] = if (c0 == 3 or c1 == 3 or c2 == 3 or c3 == 3)
+            0xFFFF_FFFF
+        else
+            c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+    }
+    break :blk tbl;
+};
+
 /// Losslessly decodes a Mistral 5 Mode 0/1/2 UE8M0 scale payload into flat `[rows * cols]` raw bytes,
 /// validating mode, lengths, and strictly increasing escape indices.
 pub fn decodeRaggedScales(
@@ -499,9 +522,12 @@ pub fn decodeRaggedScales(
     cols: usize,
     out_raw: []u8,
 ) !void {
-    const total = rows * cols;
+    const total = std.math.mul(usize, rows, cols) catch return error.InvalidScale;
     if (out_raw.len < total) return error.InvalidScale;
-    if (total == 0) return;
+    if (total == 0) {
+        if (mode > 2 or data.len != 0 or esc_val.len != 0 or esc_idx_bytes.len != 0) return error.InvalidScale;
+        return;
+    }
     switch (mode) {
         0 => {
             if (data.len != total) return error.InvalidScale;
@@ -509,15 +535,49 @@ pub fn decodeRaggedScales(
         },
         1 => {
             if (aux.len != 4) return error.InvalidScale;
-            const need_codes = (total + 3) / 4;
+            const need_codes = (total - 1) / 4 + 1;
             if (data.len != need_codes) return error.InvalidScale;
             const esc_count = esc_val.len;
-            if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            if (esc_idx_bytes.len % 4 != 0 or esc_idx_bytes.len / 4 != esc_count) return error.InvalidScale;
+            const table: [4]u8 = aux[0..4].*;
+            var fast: [256]u32 = undefined;
+            for (0..256) |b| {
+                const c0 = b & 3;
+                const c1 = (b >> 2) & 3;
+                const c2 = (b >> 4) & 3;
+                const c3 = b >> 6;
+                fast[b] = if (c0 == 3 or c1 == 3 or c2 == 3 or c3 == 3)
+                    0xFFFF_FFFF
+                else
+                    @as(u32, table[c0]) | (@as(u32, table[c1]) << 8) | (@as(u32, table[c2]) << 16) | (@as(u32, table[c3]) << 24);
+            }
             var esc_pos: usize = 0;
-            for (0..total) |idx| {
-                const code = (data[idx >> 2] >> @intCast(2 * (idx & 3))) & 3;
+            var idx: usize = 0;
+            while (total - idx >= 4) : (idx += 4) {
+                const byte = data[idx >> 2];
+                const packed_val = fast[byte];
+                if (packed_val != 0xFFFF_FFFF) {
+                    std.mem.writeInt(u32, out_raw[idx..][0..4], packed_val, .little);
+                } else {
+                    var k: usize = 0;
+                    while (k < 4) : (k += 1) {
+                        const code = (byte >> @intCast(2 * k)) & 3;
+                        const at = idx + k;
+                        if (code != 3) {
+                            out_raw[at] = table[@intCast(code)];
+                        } else {
+                            if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                            out_raw[at] = esc_val[esc_pos];
+                            esc_pos += 1;
+                        }
+                    }
+                }
+            }
+            while (idx < total) : (idx += 1) {
+                const byte = data[idx >> 2];
+                const code = (byte >> @intCast(2 * (idx & 3))) & 3;
                 if (code != 3) {
-                    out_raw[idx] = aux[code];
+                    out_raw[idx] = table[@intCast(code)];
                 } else {
                     if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
                     out_raw[idx] = esc_val[esc_pos];
@@ -528,22 +588,49 @@ pub fn decodeRaggedScales(
         },
         2 => {
             if (aux.len != rows) return error.InvalidScale;
-            const row_stride = (cols + 3) / 4;
-            if (data.len != rows * row_stride) return error.InvalidScale;
+            const row_stride = (cols - 1) / 4 + 1;
+            const need_data = std.math.mul(usize, rows, row_stride) catch return error.InvalidScale;
+            if (data.len != need_data) return error.InvalidScale;
             const esc_count = esc_val.len;
-            if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            if (esc_idx_bytes.len % 4 != 0 or esc_idx_bytes.len / 4 != esc_count) return error.InvalidScale;
             var esc_pos: usize = 0;
             for (0..rows) |r| {
                 const base = aux[r];
                 const row_codes = data[r * row_stride ..][0..row_stride];
-                for (0..cols) |c| {
-                    const idx = r * cols + c;
-                    const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
+                const row_out = r * cols;
+                var c: usize = 0;
+                if (base <= 252) {
+                    const base4 = @as(u32, base) * 0x0101_0101;
+                    while (cols - c >= 4) : (c += 4) {
+                        const byte = row_codes[c >> 2];
+                        const packed_val = mode2_fast_lut[byte];
+                        if (packed_val != 0xFFFF_FFFF) {
+                            std.mem.writeInt(u32, out_raw[row_out + c ..][0..4], packed_val + base4, .little);
+                        } else {
+                            var k: usize = 0;
+                            while (k < 4) : (k += 1) {
+                                const code = (byte >> @intCast(2 * k)) & 3;
+                                const at = row_out + c + k;
+                                if (code != 3) {
+                                    out_raw[at] = base + code;
+                                } else {
+                                    if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                                    out_raw[at] = esc_val[esc_pos];
+                                    esc_pos += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                while (c < cols) : (c += 1) {
+                    const byte = row_codes[c >> 2];
+                    const code = (byte >> @intCast(2 * (c & 3))) & 3;
+                    const at = row_out + c;
                     if (code != 3) {
-                        out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
+                        out_raw[at] = std.math.add(u8, base, code) catch return error.InvalidScale;
                     } else {
-                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
-                        out_raw[idx] = esc_val[esc_pos];
+                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                        out_raw[at] = esc_val[esc_pos];
                         esc_pos += 1;
                     }
                 }
@@ -576,6 +663,74 @@ fn collectLocalHitsFirst(
     allow_sentinel: bool,
 ) !usize {
     return collectHitsFirstTyped(LocalExpertId, ids, num_experts, cached_mask, seen, out_unique, allow_sentinel);
+}
+
+/// Deduplicates routed expert IDs across multiple prefill chunks (`chunks[0..K]`) into `out_unique`
+/// with cached hits placed first and misses appended in deterministic first-seen order.
+pub fn collectGroupedHitsFirst(
+    chunks: []const []const u32,
+    num_experts: usize,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []u16,
+) !usize {
+    const n_exp = std.math.cast(u16, num_experts) orelse return error.ExpertOutOfRange;
+    return collectGroupedHitsFirstTyped(u16, chunks, n_exp, cached_mask, seen, out_unique, false);
+}
+
+fn collectLocalGroupedHitsFirst(
+    chunks: []const []const u32,
+    num_experts: u16,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []LocalExpertId,
+    allow_sentinel: bool,
+) !usize {
+    return collectGroupedHitsFirstTyped(LocalExpertId, chunks, num_experts, cached_mask, seen, out_unique, allow_sentinel);
+}
+
+fn collectGroupedHitsFirstTyped(
+    comptime OutT: type,
+    chunks: []const []const u32,
+    num_experts: u16,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []OutT,
+    allow_sentinel: bool,
+) !usize {
+    const n_exp: usize = num_experts;
+    @memset(seen[0..n_exp], false);
+    var hits_n: usize = 0;
+    var misses_n: usize = 0;
+    for (chunks) |ids| {
+        for (ids) |raw_e| {
+            const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+            const e = local.index();
+            if (seen[e]) continue;
+            seen[e] = true;
+            if (cached_mask[e]) {
+                out_unique[hits_n] = if (OutT == LocalExpertId) local else local.asU16();
+                hits_n += 1;
+            } else {
+                misses_n += 1;
+            }
+        }
+    }
+    if (misses_n == 0) return hits_n;
+    var pos = hits_n;
+    for (chunks) |ids| {
+        for (ids) |raw_e| {
+            const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+            const e = local.index();
+            if (!seen[e]) continue;
+            seen[e] = false;
+            if (!cached_mask[e]) {
+                out_unique[pos] = if (OutT == LocalExpertId) local else local.asU16();
+                pos += 1;
+            }
+        }
+    }
+    return pos;
 }
 
 fn collectHitsFirstTyped(
@@ -742,7 +897,7 @@ pub const StreamEngine = struct {
         defer allocator.free(layer_max_hs);
         @memset(layer_max_hs, m.expert_hidden_dim);
 
-        var max_ragged_expert_bytes: usize = 0;
+        var max_ragged_scale_bytes: usize = 0;
 
         if (layout == .pair1) {
             pair1_spans = try allocator.alloc(Pair1ExpertSpan, num_moe * num_experts);
@@ -841,7 +996,6 @@ pub const StreamEngine = struct {
                     const end_rel = offsets_buf[global_e.index() + 1];
                     if (end_rel < start_rel) return error.InvalidExpertOffset;
                     const total_len: u32 = std.math.cast(u32, end_rel - start_rel) orelse return error.Overflow;
-                    max_ragged_expert_bytes = @max(max_ragged_expert_bytes, total_len);
 
                     const dst = &ragged_spans[moe_idx * num_experts + local_e.index()];
                     dst.file_idx = file_idx;
@@ -860,6 +1014,14 @@ pub const StreamEngine = struct {
                         mat[2].* = @intCast(wp.entry.offset - start_rel);
                         mat[3].* = @intCast(wp.entry.nbytes);
                         mat[4].* = try inspectRaggedScale(src, spec.mixer_sublayer, global_e, mat[0], h_part.fd, start_rel, end_rel);
+                    }
+                    if (h > 0) {
+                        const r1 = try raggedScaleRun(dst.ws1);
+                        const r2 = try raggedScaleRun(dst.ws2);
+                        if (@as(u64, r1.lo) + @as(u64, r1.len) > total_len or @as(u64, r2.lo) + @as(u64, r2.len) > total_len)
+                            return error.InvalidExpertOffset;
+                        const scale_bytes = std.math.add(usize, @as(usize, r1.len), @as(usize, r2.len)) catch return error.Overflow;
+                        max_ragged_scale_bytes = @max(max_ragged_scale_bytes, scale_bytes);
                     }
                 }
                 layer_max_hs[moe_idx] = max_h;
@@ -901,8 +1063,8 @@ pub const StreamEngine = struct {
             built_layers += 1;
         }
 
-        const ragged_bounce: []u8 = if (layout == .ragged and max_ragged_expert_bytes > 0)
-            try allocator.alloc(u8, max_ragged_expert_bytes * @as(usize, @min(slots, @as(u16, 16))))
+        const ragged_bounce: []u8 = if (layout == .ragged and max_ragged_scale_bytes > 0)
+            try allocator.alloc(u8, max_ragged_scale_bytes * @as(usize, @min(slots, @as(u16, 16))))
         else
             &.{};
         errdefer if (ragged_bounce.len != 0) allocator.free(ragged_bounce);
@@ -1768,6 +1930,305 @@ pub const StreamEngine = struct {
         return mxfp4_nax.mixPairs(lossless.specs[5], pairs, local_weights);
     }
 
+    pub const GroupedChunk = struct {
+        latent: Arr,
+        host_ids: []const u32,
+        weights: Arr,
+    };
+
+    fn evalActive(arrs: []const Arr) !void {
+        var batch: [16]Arr = undefined;
+        var n: usize = 0;
+        for (arrs) |a| {
+            if (a.ctx == null) continue;
+            batch[n] = a;
+            n += 1;
+            if (n == batch.len) {
+                try api.evalAll(&batch);
+                n = 0;
+            }
+        }
+        if (n > 0) try api.evalAll(batch[0..n]);
+    }
+
+    fn asyncEvalActive(arrs: []const Arr) !void {
+        var batch: [16]Arr = undefined;
+        var n: usize = 0;
+        for (arrs) |a| {
+            if (a.ctx == null) continue;
+            batch[n] = a;
+            n += 1;
+            if (n == batch.len) {
+                try api.asyncEval(&batch);
+                n = 0;
+            }
+        }
+        if (n > 0) try api.asyncEval(batch[0..n]);
+    }
+
+    /// Wave-major grouped routed latent execution across `chunks[0..K]` for one streamed MoE layer:
+    /// unions unique routed experts across all `K` chunks (cached hits first), runs the outer `lc.slots`
+    /// wave loop ONCE per layer, and reduces every wave immediately into per-chunk FP32 `out_sums[k]`
+    /// (`[len_k, latent_dim]`) prior to `mixNormRotated(..., topk=0)`. Uses zero extra slab RAM and
+    /// supports `.pair1`, `.ragged`, and `.dense`.
+    pub fn routedLatentGrouped(
+        self: *StreamEngine,
+        moe_idx: usize,
+        chunks: []const GroupedChunk,
+        clamp_scale: f32,
+        out_sums: []Arr,
+    ) !void {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        if (chunks.len == 0 or chunks.len != out_sums.len) return error.TensorShape;
+        @memset(out_sums, api.none);
+        errdefer freeAll(out_sums);
+
+        const lat_c: c_int = @intCast(self.latent_dim);
+        var topk: usize = 0;
+        var total_t: usize = 0;
+        var max_pairs: usize = 0;
+        for (chunks, 0..) |ch, ci| {
+            const l_dims = api.getShape(ch.latent);
+            const w_dims = api.getShape(ch.weights);
+            if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] != lat_c or api.dtype(ch.latent) != .bfloat16)
+                return error.TensorShape;
+            if (w_dims.len != 2 or w_dims[0] != l_dims[0] or w_dims[1] <= 0 or api.dtype(ch.weights) != .float32)
+                return error.TensorShape;
+            const t_k: usize = @intCast(l_dims[0]);
+            const tk: usize = @intCast(w_dims[1]);
+            if (ci == 0) topk = tk else if (tk != topk) return error.TensorShape;
+            const pairs_k = t_k * topk;
+            if (ch.host_ids.len != pairs_k) return error.TensorShape;
+            total_t += t_k;
+            max_pairs = @max(max_pairs, pairs_k);
+        }
+        const topk_i: c_int = @intCast(topk);
+        const lc = &self.layers[moe_idx];
+        self.fwd_rows = total_t;
+
+        const id_slices = try self.allocator.alloc([]const u32, chunks.len);
+        defer self.allocator.free(id_slices);
+        for (chunks, id_slices) |ch, *dst| dst.* = ch.host_ids;
+
+        var cached_mask: [512]bool = @splat(false);
+        var seen_mask: [512]bool = @splat(false);
+        var unique_buf: [512]LocalExpertId = undefined;
+        lc.cache.cachedMask(cached_mask[0..self.num_experts]);
+        const unique_count = try collectLocalGroupedHitsFirst(
+            id_slices,
+            self.num_experts,
+            cached_mask[0..self.num_experts],
+            seen_mask[0..self.num_experts],
+            unique_buf[0..self.num_experts],
+            false,
+        );
+        const unique = unique_buf[0..unique_count];
+
+        var hits: usize = 0;
+        while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
+        if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
+
+        const dense_nax_geom = self.layout == .dense and (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
+        const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
+
+        // Single-wave fast path: every unique expert across all K chunks fits in `lc.slots` at once.
+        if (!split and unique_count <= lc.slots and lc.slots >= topk) {
+            _ = try self.resolveAndFillWave(moe_idx, unique, false);
+            self.total_waves += 1;
+
+            const remapped_host = try self.allocator.alloc(u32, max_pairs);
+            defer self.allocator.free(remapped_host);
+            for (chunks, 0..) |ch, k| {
+                const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                const pairs_k = t_k * topk;
+                for (ch.host_ids, remapped_host[0..pairs_k]) |raw_e, *dst| {
+                    const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                    const slot = lc.slotOf(local);
+                    std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                    dst.* = slot.raw();
+                }
+                const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t_k), topk_i }, .uint32);
+                defer api.free(remapped);
+                const dense_use_nax = dense_nax_geom and mxfp4_nax.isAvailable(t_k);
+                out_sums[k] = try self.singleWavePartial(lc, ch.latent, remapped, ch.weights, clamp_scale, dense_use_nax);
+            }
+            return;
+        }
+
+        // Multi-wave PAIR1: outer wave loop runs ONCE across all K chunks, reducing directly into FP32 `out_sums[k]`.
+        if (lc.bank == .pair1) {
+            const ids_buf = try self.allocator.alloc(u32, max_pairs);
+            defer self.allocator.free(ids_buf);
+            var start: usize = 0;
+            while (start < unique.len) : (start += lc.slots) {
+                const wave = unique[start..@min(start + lc.slots, unique.len)];
+                _ = try self.resolveAndFillWave(moe_idx, wave, false);
+                self.total_waves += 1;
+
+                for (chunks, 0..) |ch, k| {
+                    const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                    const pairs_k = t_k * topk;
+                    const matched = remapPair1WaveCount(ch.host_ids, wave, lc.cache.expert_to_slot, lc.slots, ids_buf[0..pairs_k]);
+                    if (matched == 0) continue;
+                    const local = try api.newData(ids_buf.ptr, &.{ @intCast(t_k), topk_i }, .uint32);
+                    defer api.free(local);
+                    const values = try pair1_moe.forwardPair1Moe(ch.latent, local, ch.weights, lc.bank.pair1.asBank(), topk_i);
+                    defer api.free(values);
+                    const next = if (out_sums[k].ctx == null) try api.retain(values) else try api.binary(.add, out_sums[k], values);
+                    api.free(out_sums[k]);
+                    out_sums[k] = next;
+                }
+                // Retire ALL K chunks' slab readers before the next wave replaces slots and their prefixes.
+                if (start + lc.slots < unique.len) try evalActive(out_sums);
+            }
+            for (chunks, 0..) |ch, k| {
+                if (out_sums[k].ctx == null) {
+                    out_sums[k] = try api.zeros(&.{ api.getShape(ch.latent)[0], lat_c }, .float32);
+                }
+            }
+            return;
+        }
+
+        // Multi-wave `.ragged` / `.dense`: preserve `collectLocalGroupedHitsFirst` + split hit-wave,
+        // execute all K chunks inside each resident wave, and immediately reduce each wave into per-chunk
+        // FP32 `out_sums[k] [len_k, latent_dim]` so transient VRAM stays bounded (no cross-wave stacking).
+        const num_waves = (unique_count + lc.slots - 1) / lc.slots + @as(usize, @intFromBool(split));
+        const scratch = try self.allocator.alloc(u32, 3 * max_pairs);
+        defer self.allocator.free(scratch);
+        const gather_idx = scratch[0..max_pairs];
+        const wave_tokens = scratch[max_pairs .. 2 * max_pairs];
+        const wave_slots: []CacheSlotId = @ptrCast(scratch[2 * max_pairs ..]);
+
+        var any_dense_nax = false;
+        if (dense_nax_geom) {
+            for (chunks) |ch| {
+                if (mxfp4_nax.isAvailable(@intCast(api.getShape(ch.latent)[0]))) {
+                    any_dense_nax = true;
+                    break;
+                }
+            }
+        }
+        const dense_ones = if (any_dense_nax) blk: {
+            const ones = try self.allocator.alloc(f32, max_pairs);
+            defer self.allocator.free(ones);
+            @memset(ones, 1);
+            break :blk try api.newData(ones.ptr, &.{ @intCast(max_pairs), 1 }, .float32);
+        } else api.none;
+        defer api.free(dense_ones);
+
+        const zero_row = try api.zeros(&.{ 1, lat_c }, .float32);
+        defer api.free(zero_row);
+
+        const nax_rows: usize = @intCast(lossless.naxMinRows());
+        const has_nax = @import("sushi_device").current().has(.matrix_g17);
+        var in_wave: [512]bool = @splat(false);
+        var hit_wave_in_flight = false;
+        errdefer if (hit_wave_in_flight) {
+            api.synchronize(api.stream()) catch {};
+        };
+
+        for (0..num_waves) |w| {
+            const hit_wave = split and w == 0;
+            const block = if (split) w -| 1 else w;
+            const start = block * lc.slots;
+            const end = @min(start + lc.slots, unique_count);
+            const wave_experts = if (hit_wave) unique[0..hits] else if (split and w == 1) unique[hits..end] else unique[start..end];
+            // Resolve the whole first block together, pinning every in-flight hit during admission.
+            if (!hit_wave) _ = try self.resolveAndFillWave(moe_idx, unique[start..end], false);
+            self.total_waves += 1;
+
+            for (wave_experts) |e| in_wave[e.index()] = true;
+            defer for (wave_experts) |e| {
+                in_wave[e.index()] = false;
+            };
+
+            for (chunks, 0..) |ch, k| {
+                const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                const pairs_k = t_k * topk;
+                var p_count: usize = 0;
+                for (ch.host_ids, 0..) |raw_e, pair_idx| {
+                    const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                    if (!in_wave[local.index()]) {
+                        gather_idx[pair_idx] = std.math.maxInt(u32);
+                        continue;
+                    }
+                    const slot = lc.slotOf(local);
+                    std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                    wave_tokens[p_count] = @intCast(pair_idx / topk);
+                    wave_slots[p_count] = slot;
+                    gather_idx[pair_idx] = @intCast(p_count);
+                    p_count += 1;
+                }
+                if (p_count == 0) continue;
+
+                const dense_use_nax = dense_nax_geom and mxfp4_nax.isAvailable(t_k);
+                const dense_allow_mma = t_k >= @as(usize, @intCast(moe_mod.mma_min_rows));
+                const ragged_want_sorted = self.layout == .ragged and lossless.needsSort(t_k, pairs_k, nax_rows);
+                const pair_weights = if (dense_use_nax)
+                    try api.retain(dense_ones)
+                else if (self.layout == .ragged)
+                    try api.reshape(ch.weights, &.{ @intCast(pairs_k), 1 })
+                else
+                    api.none;
+                defer api.free(pair_weights);
+
+                const wave_pairs = try self.runWave(
+                    lc,
+                    ch.latent,
+                    wave_tokens[0..p_count],
+                    wave_slots[0..p_count],
+                    pair_weights,
+                    clamp_scale,
+                    dense_use_nax,
+                    dense_allow_mma,
+                    ragged_want_sorted,
+                    has_nax,
+                );
+                defer api.free(wave_pairs);
+
+                const wave_sum = blk: {
+                    if (p_count == pairs_k) {
+                        const idx_arr = try api.newData(gather_idx.ptr, &.{@intCast(pairs_k)}, .uint32);
+                        defer api.free(idx_arr);
+                        const gathered = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(wave_pairs), api.core_mod.of(idx_arr), 0));
+                        defer api.free(gathered);
+                        break :blk try mxfp4_nax.mixPairs(lossless.specs[5], gathered, ch.weights);
+                    }
+                    for (gather_idx[0..pairs_k]) |*gi| {
+                        if (gi.* == std.math.maxInt(u32)) gi.* = @intCast(p_count);
+                    }
+                    const stacked = try api.concat(&.{ wave_pairs, zero_row }, 0);
+                    defer api.free(stacked);
+                    const idx_arr = try api.newData(gather_idx.ptr, &.{@intCast(pairs_k)}, .uint32);
+                    defer api.free(idx_arr);
+                    const gathered = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(idx_arr), 0));
+                    defer api.free(gathered);
+                    break :blk try mxfp4_nax.mixPairs(lossless.specs[5], gathered, ch.weights);
+                };
+                defer api.free(wave_sum);
+
+                const next = if (out_sums[k].ctx == null) try api.retain(wave_sum) else try api.binary(.add, out_sums[k], wave_sum);
+                api.free(out_sums[k]);
+                out_sums[k] = next;
+            }
+
+            if (hit_wave) {
+                try asyncEvalActive(out_sums);
+                hit_wave_in_flight = true;
+            } else if (w + 1 < num_waves) {
+                // Retire EVERY active chunk's readers (including hit_wave) before the next block can evict any slot.
+                try evalActive(out_sums);
+                hit_wave_in_flight = false;
+            }
+        }
+
+        for (chunks, 0..) |ch, k| {
+            if (out_sums[k].ctx == null) {
+                out_sums[k] = try api.zeros(&.{ api.getShape(ch.latent)[0], lat_c }, .float32);
+            }
+        }
+    }
+
     // Only bias selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.
     // Nano (`bias_on_score == true`) uploads packed `[2*E]` (`[eff_bias, mult]`) via `fillPackedBias`;
     // Flash (`bias_on_score == false`) uploads shifted `[E]` via `fillLogitShiftBias` (zero GPU `add` dispatch).
@@ -2010,60 +2471,49 @@ pub const StreamEngine = struct {
             },
             .ragged => |b| {
                 // Chunk ragged misses so all parallel reads fit inside `self.ragged_bounce`.
+                // Weights read straight into their slot slabs; only the small scale regions use bounce.
+                const chunk_max: usize = 128;
                 var total_bytes: u64 = 0;
                 var i: usize = 0;
-                var ops: [512]expert_io.ReadOp = undefined;
-                var bounce_offs: [512]usize = undefined;
+                var ops: [chunk_max * 4]expert_io.ReadOp = undefined;
+                var bounce_offs: [chunk_max]usize = undefined;
+                var ws1_runs: [chunk_max]ScaleRun = undefined;
+                var ws2_runs: [chunk_max]ScaleRun = undefined;
+                const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
+                const l_dim: usize = self.latent_dim;
 
                 while (i < misses.len) {
                     var chunk_end = i;
                     var bounce_pos: usize = 0;
                     while (chunk_end < misses.len) {
+                        const ci = chunk_end - i;
+                        if (ci >= chunk_max) break;
                         const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
-                        const need: usize = span.total_len;
-                        if (bounce_pos + need > self.ragged_bounce.len) {
-                            if (chunk_end == i) {
-                                // Grow bounce if a single expert somehow exceeded initial cap.
-                                const grown = try self.allocator.realloc(self.ragged_bounce, need);
-                                self.ragged_bounce = grown;
-                            } else break;
+                        const r1: ScaleRun = if (span.h == 0) .{ .lo = 0, .len = 0 } else try raggedScaleRun(span.ws1);
+                        const r2: ScaleRun = if (span.h == 0) .{ .lo = 0, .len = 0 } else try raggedScaleRun(span.ws2);
+                        const need = std.math.add(usize, @as(usize, r1.len), @as(usize, r2.len)) catch return error.InvalidScale;
+                        if (need > self.ragged_bounce.len -| bounce_pos and chunk_end > i) break;
+                        if (need > self.ragged_bounce.len -| bounce_pos) {
+                            // Grow bounce if a single expert somehow exceeded initial cap.
+                            const grown = try self.allocator.realloc(self.ragged_bounce, need);
+                            self.ragged_bounce = grown;
                         }
-                        bounce_offs[chunk_end] = bounce_pos;
+                        bounce_offs[ci] = bounce_pos;
+                        ws1_runs[ci] = r1;
+                        ws2_runs[ci] = r2;
                         bounce_pos += need;
                         chunk_end += 1;
                     }
 
                     var n_ops: usize = 0;
-                    for (i..chunk_end) |k| {
-                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[k].expert)];
-                        if (span.total_len == 0) continue;
-                        ops[n_ops] = .{
-                            .fd = self.fds[span.file_idx],
-                            .offset = span.start,
-                            .dst = self.ragged_bounce[bounce_offs[k]..][0..span.total_len],
-                        };
-                        n_ops += 1;
-                        total_bytes += span.total_len;
-                    }
-                    if (n_ops > 0) {
-                        sortReadOps(ops[0..n_ops]);
-                        try self.io_pool.readBatch(ops[0..n_ops]);
-                    }
-
-                    // Unpack weights and losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
-                    const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
-                    const l_dim: usize = self.latent_dim;
-                    for (i..chunk_end) |k| {
-                        const m_entry = misses[k];
+                    for (misses[i..chunk_end], 0..) |m_entry, ci| {
                         const s = m_entry.slot.index();
                         const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
-                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
                         const w1_dst = slab_bytes[b.off_w1 + s * b.slot_w1 ..][0..b.slot_w1];
                         const w2_dst = slab_bytes[b.off_w2 + s * b.slot_w2 ..][0..b.slot_w2];
-                        const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
-                        const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
                         if (span.h == 0) {
-                            // Dead ragged expert: install 1 neutral 32-row zero block with scale 127.
+                            const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
+                            const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
                             expert_h_slice[s] = 32;
                             @memset(w1_dst[0 .. 32 * (l_dim / 2)], 0);
                             @memset(ws1_dst[0 .. 32 * (l_dim / 32)], 127);
@@ -2071,12 +2521,48 @@ pub const StreamEngine = struct {
                             @memset(ws2_dst[0..l_dim], 127);
                             continue;
                         }
+                        if (span.w1_len > w1_dst.len or span.w2_len > w2_dst.len) return error.InvalidWeightShape;
+                        if (span.w1_len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.w1_rel, .dst = w1_dst[0..span.w1_len] };
+                            n_ops += 1;
+                            total_bytes += span.w1_len;
+                        }
+                        if (span.w2_len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.w2_rel, .dst = w2_dst[0..span.w2_len] };
+                            n_ops += 1;
+                            total_bytes += span.w2_len;
+                        }
+                        const r1 = ws1_runs[ci];
+                        if (r1.len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r1.lo, .dst = self.ragged_bounce[bounce_offs[ci]..][0..r1.len] };
+                            n_ops += 1;
+                            total_bytes += r1.len;
+                        }
+                        const r2 = ws2_runs[ci];
+                        if (r2.len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r2.lo, .dst = self.ragged_bounce[bounce_offs[ci] + r1.len ..][0..r2.len] };
+                            n_ops += 1;
+                            total_bytes += r2.len;
+                        }
+                    }
+                    if (n_ops > 0) {
+                        sortReadOps(ops[0..n_ops]);
+                        try self.io_pool.readBatch(ops[0..n_ops]);
+                    }
+
+                    // Losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
+                    for (misses[i..chunk_end], 0..) |m_entry, ci| {
+                        const s = m_entry.slot.index();
+                        const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
+                        if (span.h == 0) continue;
+                        const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
+                        const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
                         expert_h_slice[s] = span.h;
                         const h: usize = span.h;
-                        @memcpy(w1_dst[0..span.w1_len], raw[span.w1_rel..][0..span.w1_len]);
-                        @memcpy(w2_dst[0..span.w2_len], raw[span.w2_rel..][0..span.w2_len]);
-                        try unpackRaggedScale(raw, span.ws1, h, l_dim / 32, ws1_dst);
-                        try unpackRaggedScale(raw, span.ws2, l_dim, h / 32, ws2_dst);
+                        const r1 = ws1_runs[ci];
+                        const r2 = ws2_runs[ci];
+                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci]..][0..r1.len], span.ws1, r1.lo, h, l_dim / 32, ws1_dst);
+                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci] + r1.len ..][0..r2.len], span.ws2, r2.lo, l_dim, h / 32, ws2_dst);
                     }
                     i = chunk_end;
                 }
@@ -2185,14 +2671,44 @@ fn shortNaxPairs(x: Arr, slots: []const CacheSlotId, bank: lossless.RaggedBank, 
     }
 }
 
-fn unpackRaggedScale(raw: []const u8, meta: RaggedScaleMeta, rows: usize, cols: usize, out: []u8) !void {
-    if (meta.mode_rel >= raw.len) return error.InvalidScale;
-    const disk_mode = raw[meta.mode_rel];
-    if (disk_mode != meta.mode) return error.InvalidScale;
-    const data = raw[meta.data_rel..][0..meta.data_len];
-    const aux = if (meta.aux_len > 0) raw[meta.aux_rel..][0..meta.aux_len] else &[_]u8{};
-    const esc_idx = if (meta.esc_count > 0) raw[meta.esc_idx_rel..][0 .. @as(usize, meta.esc_count) * 4] else &[_]u8{};
-    const esc_val = if (meta.esc_count > 0) raw[meta.esc_val_rel..][0..meta.esc_count] else &[_]u8{};
+const ScaleRun = struct { lo: u32, len: u32 };
+
+fn raggedScaleRun(meta: RaggedScaleMeta) error{InvalidScale}!ScaleRun {
+    var lo: u64 = meta.mode_rel;
+    var hi: u64 = @as(u64, meta.mode_rel) + 1;
+    const esc_idx_len: u64 = @as(u64, meta.esc_count) * 4;
+    inline for (.{
+        .{ @as(u64, meta.data_rel), @as(u64, meta.data_len) },
+        .{ @as(u64, meta.aux_rel), @as(u64, meta.aux_len) },
+        .{ @as(u64, meta.esc_idx_rel), esc_idx_len },
+        .{ @as(u64, meta.esc_val_rel), @as(u64, meta.esc_count) },
+    }) |p| {
+        if (p[1] > 0) {
+            lo = @min(lo, p[0]);
+            hi = @max(hi, p[0] + p[1]);
+        }
+    }
+    if (hi > std.math.maxInt(u32)) return error.InvalidScale;
+    return .{ .lo = @intCast(lo), .len = @intCast(hi - lo) };
+}
+
+fn scaleRunSlice(run: []const u8, run_lo: u32, rel: u32, len: usize) error{InvalidScale}![]const u8 {
+    if (len == 0) return &[_]u8{};
+    if (rel < run_lo) return error.InvalidScale;
+    const off: usize = @intCast(rel - run_lo);
+    const end = std.math.add(usize, off, len) catch return error.InvalidScale;
+    if (end > run.len) return error.InvalidScale;
+    return run[off..end];
+}
+
+fn unpackRaggedScaleRun(run: []const u8, meta: RaggedScaleMeta, run_lo: u32, rows: usize, cols: usize, out: []u8) !void {
+    const mode_slice = try scaleRunSlice(run, run_lo, meta.mode_rel, 1);
+    if (mode_slice[0] != meta.mode) return error.InvalidScale;
+    const esc_idx_len = std.math.mul(usize, @as(usize, meta.esc_count), 4) catch return error.InvalidScale;
+    const data = try scaleRunSlice(run, run_lo, meta.data_rel, meta.data_len);
+    const aux = try scaleRunSlice(run, run_lo, meta.aux_rel, meta.aux_len);
+    const esc_idx = try scaleRunSlice(run, run_lo, meta.esc_idx_rel, esc_idx_len);
+    const esc_val = try scaleRunSlice(run, run_lo, meta.esc_val_rel, meta.esc_count);
     try decodeRaggedScales(meta.mode, data, aux, esc_idx, esc_val, rows, cols, out);
 }
 
@@ -2209,6 +2725,7 @@ fn inspectRaggedScale(
     const e_raw = expert.raw();
     const mode_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, e_raw, which })) orelse return error.MissingWeight;
     try checkExpertPart(mode_p, expected_fd, start_rel, end_rel);
+    if (mode_p.entry.nbytes != 1) return error.InvalidScale;
     var meta: RaggedScaleMeta = .{ .mode_rel = @intCast(mode_p.entry.offset - start_rel) };
 
     if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, e_raw, which }))) |raw_p| {
@@ -3460,4 +3977,133 @@ test "mistral5_stream: branded GlobalExpertId, LocalExpertId, and CacheSlotId en
     var big_out: [600]u16 = undefined;
     const n_uniq = try collectHitsFirst(&.{ 2, 3, 0, 1, 2 }, 4, &cached, &seen, &big_out);
     try t.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, big_out[0..n_uniq]);
+}
+
+test "mistral5_stream: decodeRaggedScales Mode 1 LUT fast path, 0xFF sentinel fallback, escapes, and odd tails" {
+    const t = std.testing;
+    var out: [16]u8 = undefined;
+
+    // Fast path (no escapes) + odd tail (total=7, ignoring 0b11 padding in top bits of byte 1).
+    const lut = [_]u8{ 10, 20, 30, 0xAA };
+    const fast_codes = [_]u8{ 0b01_10_01_00, 0b11_01_00_10 };
+    try decodeRaggedScales(1, &fast_codes, &lut, &.{}, &.{}, 1, 7, out[0..7]);
+    try t.expectEqualSlices(u8, &.{ 10, 20, 30, 20, 30, 10, 20 }, out[0..7]);
+
+    // All-0xFF LUT collides with 0xFFFF_FFFF fast-table sentinel: byte 0 has zero escapes and must
+    // fall through cleanly to scalar decode; byte 1 mixes 0xFF with an escape; byte 2 tests tail escape.
+    const ff_lut = [_]u8{ 0xFF, 0xFF, 0xFF, 0 };
+    const ff_codes = [_]u8{ 0b10_01_00_01, 0b01_11_00_10, 0b11_11_11_11 };
+    const ff_esc_idx = [_]u32{ 6, 8 };
+    const ff_esc_val = [_]u8{ 77, 88 };
+    try decodeRaggedScales(1, &ff_codes, &ff_lut, std.mem.sliceAsBytes(&ff_esc_idx), &ff_esc_val, 1, 9, out[0..9]);
+    try t.expectEqualSlices(u8, &.{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 77, 0xFF, 88 }, out[0..9]);
+
+    // Reject trailing extra escape, unsorted escape indices, and missing escape.
+    const extra_idx = [_]u32{ 6, 8, 9 };
+    const extra_val = [_]u8{ 77, 88, 99 };
+    try expectError(error.InvalidScale, decodeRaggedScales(1, &ff_codes, &ff_lut, std.mem.sliceAsBytes(&extra_idx), &extra_val, 1, 9, out[0..9]));
+    const swapped_idx = [_]u32{ 8, 6 };
+    try expectError(error.InvalidScale, decodeRaggedScales(1, &ff_codes, &ff_lut, std.mem.sliceAsBytes(&swapped_idx), &ff_esc_val, 1, 9, out[0..9]));
+    try expectError(error.InvalidScale, decodeRaggedScales(1, &ff_codes, &ff_lut, std.mem.sliceAsBytes(ff_esc_idx[0..1]), ff_esc_val[0..1], 1, 9, out[0..9]));
+
+    // Empty edge cases: valid zero-size payload succeeds, bad mode or non-empty data fails.
+    try decodeRaggedScales(0, &.{}, &.{}, &.{}, &.{}, 0, 4, out[0..0]);
+    try expectError(error.InvalidScale, decodeRaggedScales(3, &.{}, &.{}, &.{}, &.{}, 0, 0, out[0..0]));
+    try expectError(error.InvalidScale, decodeRaggedScales(0, &.{1}, &.{}, &.{}, &.{}, 0, 4, out[0..0]));
+}
+
+test "mistral5_stream: decodeRaggedScales Mode 2 LUT fast path, base 252..255 boundaries, escapes, and odd tails" {
+    const t = std.testing;
+    var out: [16]u8 = undefined;
+
+    // 3 rows x 5 cols (cols % 4 == 1):
+    // row 0 (base=100): fast path + odd tail ignoring 0b11 padding bits
+    // row 1 (base=252): fast-path boundary with escapes in both full chunk and tail
+    // row 2 (base=253): scalar fallback where 253+2=255 succeeds across 4 cols + tail escape
+    const bases = [_]u8{ 100, 252, 253 };
+    const codes = [_]u8{
+        0b00_10_01_00, 0b11_11_11_10,
+        0b10_11_01_00, 0b11_00_00_11,
+        0b10_01_00_10, 0b00_00_00_11,
+    };
+    const esc_idx = [_]u32{ 7, 9, 14 };
+    const esc_val = [_]u8{ 11, 22, 33 };
+    try decodeRaggedScales(2, &codes, &bases, std.mem.sliceAsBytes(&esc_idx), &esc_val, 3, 5, out[0..15]);
+    try t.expectEqualSlices(u8, &.{
+        100, 101, 102, 100, 102,
+        252, 253, 11,  254, 22,
+        255, 253, 254, 255, 33,
+    }, out[0..15]);
+
+    // base=254 across cols=5: code 0/1 + escape succeed; code 2 overflows in either full chunk or tail.
+    const idx4 = [_]u32{4};
+    try decodeRaggedScales(2, &.{ 0b01_00_01_00, 0b00_00_00_11 }, &.{254}, std.mem.sliceAsBytes(&idx4), &.{55}, 1, 5, out[0..5]);
+    try t.expectEqualSlices(u8, &.{ 254, 255, 254, 255, 55 }, out[0..5]);
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{ 0b00_10_00_00, 0x00 }, &.{254}, &.{}, &.{}, 1, 5, out[0..5]));
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{ 0x00, 0x02 }, &.{254}, &.{}, &.{}, 1, 5, out[0..5]));
+
+    // base=255 across cols=5: code 0 + escape succeed; code 1 overflows; trailing extra escape rejected.
+    const idx2 = [_]u32{2};
+    try decodeRaggedScales(2, &.{ 0b00_11_00_00, 0x00 }, &.{255}, std.mem.sliceAsBytes(&idx2), &.{66}, 1, 5, out[0..5]);
+    try t.expectEqualSlices(u8, &.{ 255, 255, 66, 255, 255 }, out[0..5]);
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{ 0b01_00_00_00, 0x00 }, &.{255}, &.{}, &.{}, 1, 5, out[0..5]));
+    const extra_m2_idx = [_]u32{ 2, 4 };
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{ 0b00_11_00_00, 0x00 }, &.{255}, std.mem.sliceAsBytes(&extra_m2_idx), &.{ 66, 77 }, 1, 5, out[0..5]));
+}
+
+test "mistral5_stream: raggedScaleRun and unpackRaggedScaleRun handle reordered offsets and reject overflow or OOB" {
+    const t = std.testing;
+    var buf: [128]u8 = @splat(0xEE);
+    var out: [8]u8 = undefined;
+
+    // Non-contiguous, out-of-order Mode 1 layout with gaps between fields:
+    // esc_val@16, mode@32, lut@40, codes@64, esc_idx@80.
+    buf[16] = 201;
+    buf[32] = 1;
+    @memcpy(buf[40..44], &[_]u8{ 120, 121, 122, 0 });
+    @memcpy(buf[64..66], &[_]u8{ 0b00_10_01_00, 0b00_00_00_11 });
+    std.mem.writeInt(u32, buf[80..84], 4, .little);
+
+    const meta = RaggedScaleMeta{
+        .mode = 1,
+        .mode_rel = 32,
+        .data_rel = 64,
+        .data_len = 2,
+        .aux_rel = 40,
+        .aux_len = 4,
+        .esc_idx_rel = 80,
+        .esc_val_rel = 16,
+        .esc_count = 1,
+    };
+    const run = try raggedScaleRun(meta);
+    try t.expectEqual(@as(u32, 16), run.lo);
+    try t.expectEqual(@as(u32, 68), run.len);
+    try unpackRaggedScaleRun(buf[run.lo..][0..run.len], meta, run.lo, 1, 5, out[0..5]);
+    try t.expectEqualSlices(u8, &.{ 120, 121, 122, 120, 201 }, out[0..5]);
+
+    // Zero-length data with data_rel < run_lo must not underflow.
+    buf[20] = 0;
+    const empty_meta = RaggedScaleMeta{ .mode = 0, .mode_rel = 20, .data_rel = 0, .data_len = 0 };
+    const empty_run = try raggedScaleRun(empty_meta);
+    try t.expectEqual(@as(u32, 20), empty_run.lo);
+    try t.expectEqual(@as(u32, 1), empty_run.len);
+    try unpackRaggedScaleRun(buf[empty_run.lo..][0..empty_run.len], empty_meta, empty_run.lo, 0, 0, out[0..0]);
+
+    // Overflow rejection in raggedScaleRun.
+    try expectError(error.InvalidScale, raggedScaleRun(.{ .mode = 1, .mode_rel = 0, .esc_idx_rel = 4, .esc_val_rel = 4, .esc_count = 0x4000_0000 }));
+    try expectError(error.InvalidScale, raggedScaleRun(.{ .mode = 0, .mode_rel = 10, .data_rel = std.math.maxInt(u32) - 2, .data_len = 8 }));
+    try expectError(error.InvalidScale, raggedScaleRun(.{ .mode = 0, .mode_rel = std.math.maxInt(u32) }));
+
+    // Bounds & corruption rejection in unpackRaggedScaleRun (error.InvalidScale, never panic).
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(buf[run.lo..][0 .. run.len - 1], meta, run.lo, 1, 5, out[0..5]));
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(buf[run.lo + 1 ..][0 .. run.len - 1], meta, run.lo + 1, 1, 5, out[0..5]));
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(&.{}, meta, run.lo, 1, 5, out[0..5]));
+    var bad_data = meta;
+    bad_data.data_rel = 0;
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(buf[run.lo..][0..run.len], bad_data, run.lo, 1, 5, out[0..5]));
+    var bad_aux = meta;
+    bad_aux.aux_rel = run.lo + run.len - 2;
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(buf[run.lo..][0..run.len], bad_aux, run.lo, 1, 5, out[0..5]));
+    buf[32] = 2;
+    try expectError(error.InvalidScale, unpackRaggedScaleRun(buf[run.lo..][0..run.len], meta, run.lo, 1, 5, out[0..5]));
 }

@@ -797,6 +797,95 @@ test "hy4 kernel_contracts: Chain, Absorb, and HcMixNorm fits agree 1:1 with met
             .{ .name = "LAT", .value = .{ .int = g.lat } },
         };
         try testing.expectEqual(prep_sg_ok, catalog.resolve("sushi_hy4_absorb_v_sg_prepared_into", &abs_prep_ins, &.{.float16}, &prep_targs, &res));
+
+        // BF16 NAX absorb kernels (`q_nax_bf16`, `v_nax_gated_bf16`, `v_nax_prepared_into_bf16`).
+        const sg_q_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+            .{ .name = "NOPE", .value = .{ .int = g.nope } },
+            .{ .name = "LAT", .value = .{ .int = g.lat } },
+        };
+        try testing.expectEqual(nax_ok, catalog.resolve("sushi_hy4_absorb_q_nax_bf16", &abs_q_ins, &.{.bfloat16}, &sg_q_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_absorb_q_nax_bf16", &abs_q_ins, &.{.float32}, &sg_q_targs, &res));
+
+        const abs_gated_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .bfloat16 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        const abs_gated_f32_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .float32 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        for ([_]catalog.Dtype{ .float32, .bfloat16 }) |odt| {
+            const gated_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "OT", .value = .{ .dtype = odt } },
+                .{ .name = "HEADS", .value = .{ .int = g.heads } },
+                .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+                .{ .name = "NOPE", .value = .{ .int = g.nope } },
+                .{ .name = "VDIM", .value = .{ .int = g.v } },
+                .{ .name = "LAT", .value = .{ .int = g.lat } },
+            };
+            try testing.expectEqual(nax_ok, catalog.resolve("sushi_hy4_absorb_v_nax_gated_bf16", &abs_gated_bf16_ins, &.{odt}, &gated_targs, &res));
+            try testing.expect(!catalog.resolve("sushi_hy4_absorb_v_nax_gated_bf16", &abs_gated_f32_ins, &.{odt}, &gated_targs, &res));
+        }
+
+        const abs_prep_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .bfloat16 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "suh", .dtype = .float16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        const prep_nax_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .mode = .nax, .prepared_into = true });
+        try testing.expectEqual(prep_nax_ok, catalog.resolve("sushi_hy4_absorb_v_nax_prepared_into_bf16", &abs_prep_bf16_ins, &.{.float16}, &prep_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_absorb_v_nax_prepared_into_bf16", &abs_prep_ins, &.{.float16}, &prep_targs, &res));
+    }
+
+    // 2b. NAX BF16 range attention (`sushi_hy4_attn_range_bf16`, L=512, R=64, HB=16, KT=16, NSG=9, BQ=2).
+    const attn_bf16_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "L", .value = .{ .int = 512 } },
+        .{ .name = "R", .value = .{ .int = 64 } },
+        .{ .name = "HB", .value = .{ .int = 16 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "NSG", .value = .{ .int = 9 } },
+        .{ .name = "BQ", .value = .{ .int = 2 } },
+    };
+    for ([_]catalog.Dtype{ .float32, .bfloat16 }) |sink_dt| {
+        const attn_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "ql", .dtype = .bfloat16 },
+            .{ .name = "qp", .dtype = .float32 },
+            .{ .name = "kc", .dtype = .bfloat16 },
+            .{ .name = "kp", .dtype = .bfloat16 },
+            .{ .name = "sink", .dtype = sink_dt },
+            .{ .name = "meta", .dtype = .int32 },
+        };
+        try testing.expect(catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins, &.{.bfloat16}, &attn_bf16_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins, &.{.float32}, &attn_bf16_targs, &res));
+        var bad_ql = attn_bf16_ins;
+        bad_ql[0].dtype = .float32;
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &bad_ql, &.{.bfloat16}, &attn_bf16_targs, &res));
+    }
+    const attn_bf16_ins_f32s = [_]catalog.RuntimeInput{
+        .{ .name = "ql", .dtype = .bfloat16 },
+        .{ .name = "qp", .dtype = .float32 },
+        .{ .name = "kc", .dtype = .bfloat16 },
+        .{ .name = "kp", .dtype = .bfloat16 },
+        .{ .name = "sink", .dtype = .float32 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    for ([_]struct { idx: usize, val: i32 }{
+        .{ .idx = 0, .val = 256 }, // L != 512
+        .{ .idx = 1, .val = 32 }, // R != 64
+        .{ .idx = 3, .val = 32 }, // KT != 16
+        .{ .idx = 4, .val = 5 }, // NSG != 9
+        .{ .idx = 5, .val = 1 }, // BQ != 2
+    }) |bad| {
+        var t = attn_bf16_targs;
+        t[bad.idx].value = .{ .int = bad.val };
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins_f32s, &.{.bfloat16}, &t, &res));
     }
 
     // 3. HcMixNorm: all 7 narrow/wide forms + hc_ident_mix_expand parity.
@@ -1314,4 +1403,486 @@ test "hy4.1 seats: parsePrefixCacheSeats and resolvedSeatCount gate decoupling o
     try testing.expectEqual(@as(usize, 24), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "24"));
     try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999"));
     try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999999999999999999999999999"));
+}
+
+test "hy4.1 macro: 4*H*4 poolBytes footprint, chunksWithin headroom, minTail clamp, and macroSpansPoints" {
+    const macro_math = @import("../macro_prefill_math.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const mib: u64 = 1 << 20;
+    const margin: u64 = 256 * mib;
+
+    // 1. Exact Cooler pool-class pricing of `[W, 4, H] f32` stream + `x` + `post` + `picks`/`weights` rings.
+    const footprint = struct {
+        fn calc(step: u64, dim: u64, hc: u64, top_k: u64) struct { fixed: u64, per_chunk: u64 } {
+            const stream = pool_class.poolBytes(@intCast(step *| hc *| dim *| 4));
+            const x_buf = pool_class.poolBytes(@intCast(step *| dim *| 4));
+            const post_buf = pool_class.poolBytes(@intCast(step *| hc *| 4));
+            const picks_buf = pool_class.poolBytes(@intCast(step *| top_k *| 4));
+            const weights_buf = pool_class.poolBytes(@intCast(step *| top_k *| 4));
+            return .{ .fixed = stream, .per_chunk = stream +| x_buf +| post_buf +| picks_buf +| weights_buf };
+        }
+    }.calc;
+
+    const fp_h4096 = footprint(4096, 4096, 4, 16);
+    try testing.expect(fp_h4096.fixed >= 4096 * 4 * 4096 * 4); // >= 256 MiB (64 KiB/tok)
+    const fp_rel = footprint(4096, c.dim, c.hc_mult, c.top_k);
+    try testing.expect(fp_rel.fixed >= 4096 * 4 * 3072 * 4); // >= 192 MiB (48 KiB/tok)
+
+    const ceil: u64 = 64 * 1024 * mib;
+    const need4 = fp_rel.fixed + 4 * fp_rel.per_chunk;
+    try testing.expectEqual(@as(usize, 4), macro_math.chunksWithinCeiling(margin + need4, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 3), macro_math.chunksWithinCeiling(margin + need4 - 1, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 1), macro_math.chunksWithinCeiling(margin, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 4), macro_math.chunksWithinCeiling(0, 0, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+
+    // 2. minTail clamping prevents tiny trailing sub-batches from falling below hy4_moe.use_split / window.
+    const min_tail_joined: usize = @intCast(@import("hy4_forward_call.zig").fwd.joinedRowsMax());
+    const min_tail_win = macro_math.minTailRows(c.window, min_tail_joined);
+    try testing.expect(min_tail_joined >= 16);
+    try testing.expectEqual(@as(usize, 512), min_tail_win);
+    try testing.expectEqual(@as(usize, 8192), macro_math.clampMacroTail(0, 8192 + min_tail_joined, 4096, min_tail_joined));
+    try testing.expectEqual(@as(usize, 8192 + min_tail_joined + 1), macro_math.clampMacroTail(0, 8192 + min_tail_joined + 1, 4096, min_tail_joined));
+    try testing.expectEqual(@as(usize, 8192), macro_math.clampMacroTail(0, 8192 + 512, 4096, min_tail_win));
+    try testing.expectEqual(@as(usize, 8192 + 513), macro_math.clampMacroTail(0, 8192 + 513, 4096, min_tail_win));
+
+    // 3. macroSpansPoints allows Hy4.1-Flash (`macro_captures = true`) to span aligned checkpoint grids.
+    try testing.expect(macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 8192, 0));
+    try testing.expect(macro_math.macroSpansPoints(true, 16384, 4096, true, true, 4096, 8192, 4096));
+    try testing.expect(!macro_math.macroSpansPoints(false, 16384, 4096, false, true, 4096, 8192, 0));
+    try testing.expect(!macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 6144, 0));
+    try testing.expect(!macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 8192, 1024));
+}
+
+test "hy4 BurstArm invariants: envelopeKey, coveringProbes, ledger journal/logits billing, and KvEnv journalRowsCap" {
+    const device = @import("sushi_device");
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_kv = @import("hy4_kv.zig");
+    const hy4_weights = @import("hy4_forward_call.zig").weights;
+    const manifest = @import("../pipeline_manifest.zig");
+    const model_mod = @import("../model.zig");
+
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    // 1. EnvelopeKeyInput distinguishes verify_rows_cap=8 vs verify_rows_cap=64 so cached 8-row
+    //    wide/sample envelopes can never be restored for a 64-row BurstEdit load.
+    const mk: manifest.Key = .{ .scope = "hy4-burst-test01".*, .build = @splat('1') };
+    const base_env: hy4_plan.EnvelopeKeyInput = .{
+        .manifest_key = mk,
+        .reach = 4096,
+        .joined = 16,
+        .kv = kv_quant.KVQuantConfig.symI8(),
+        .verify_rows_cap = hy4_config.verify_rows_max,
+    };
+    var wide_env = base_env;
+    wide_env.verify_rows_cap = hy4_config.burst_verify_rows_max;
+    const k8 = hy4_plan.envelopeKey(base_env);
+    const k64 = hy4_plan.envelopeKey(wide_env);
+    try testing.expect(!std.mem.eql(u8, &k8, &k64));
+
+    // 2. coveringProbesWithBurst covers BurstController cliff widths (16, 32, 33, 40, 64) on `.wide`
+    //    + rollback replay widths (15, 31, 39, 63) when burst_verify_cap=64, and omits them when burst_verify_cap=8.
+    const specs8 = try hy4_plan.coveringProbesWithBurst(testing.allocator, &c, 4096, 1024, 256, true, true, hy4_config.verify_rows_max);
+    defer testing.allocator.free(specs8);
+    const specs64 = try hy4_plan.coveringProbesWithBurst(testing.allocator, &c, 4096, 1024, 256, true, true, hy4_config.burst_verify_rows_max);
+    defer testing.allocator.free(specs64);
+    for ([_]usize{ 16, 32, 33, 40, 64 }) |vr| {
+        var found_all_64 = false;
+        var found_rep_64 = false;
+        for (specs64) |sp| {
+            if (sp.rows == vr and sp.readout == .all and sp.phase == .wide) found_all_64 = true;
+            if (sp.rows == vr - 1 and sp.readout == .none and sp.phase == .wide) found_rep_64 = true;
+        }
+        try testing.expect(found_all_64);
+        try testing.expect(found_rep_64);
+        for (specs8) |sp| {
+            try testing.expect(!(sp.rows == vr and sp.readout == .all));
+        }
+    }
+
+    // 3. hy4_ledger bills expanded journal rings + logits ONLY on resident single-node NAX GPU with DFly2.1,
+    //    adding ZERO bytes on streamed (e.g. 32 GB M1 Max), TP, or non-NAX loads.
+    var base_cfg: model_mod.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .hidden_size = c.dim,
+        .num_hidden_layers = c.layers,
+        .vocab_size = c.vocab,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .stream_mtp_head = true,
+        .expert_layout = .trellis_k4,
+    };
+    hy4_config.set(&base_cfg, c);
+    var res_cfg = base_cfg;
+    res_cfg.expert_resident = true;
+    var tp_cfg = res_cfg;
+    tp_cfg.tp = .{ .rank = 0, .size = 2 };
+
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&base_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&tp_cfg, true));
+    }
+    {
+        const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax.end();
+        try testing.expectEqual(@as(u64, hy4_config.burst_verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, false));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&base_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&tp_cfg, true));
+        // Non-streamed resident packs (`expert_streaming == false`) agree with `arch.init` and bill 64 rows.
+        var non_stream_cfg = base_cfg;
+        non_stream_cfg.expert_streaming = false;
+        non_stream_cfg.expert_resident = false;
+        try testing.expect(hy4_config.isResidentConfig(&non_stream_cfg));
+        try testing.expectEqual(@as(u64, hy4_config.burst_verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&non_stream_cfg, true));
+
+        const pick8 = hy4_ledger.pickBytesFor(&c, 8);
+        const pick64 = hy4_ledger.pickBytesFor(&c, 64);
+        const lg16 = hy4_ledger.logitsBytesFor(&c, 16, 8);
+        const lg64 = hy4_ledger.logitsBytesFor(&c, 16, 64);
+        try testing.expect(pick64 > pick8);
+        try testing.expect(lg64 > lg16);
+
+        const res_terms = hy4_ledger.ledgerTerms(&res_cfg, 8, 4096).?;
+        const tp_terms = hy4_ledger.ledgerTerms(&tp_cfg, 8, 4096).?;
+        const expected_delta = (pick64 - pick8) + (lg64 - lg16) +
+            res_terms.per_token * ((hy4_config.burst_verify_rows_max - 1) - (@import("../sampler_draw.zig").max_rows - 1));
+        try testing.expectEqual(tp_terms.fixed + expected_delta, res_terms.fixed);
+    }
+
+    // 4. hy4_kv.KvEnv.journalRowsCap / journals / keepRowsApplies respect per-model cap without getenv.
+    var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+    layers[0].indexer = null;
+    var tiny_c = c;
+    tiny_c.layers = 1; // 1 sliding layer (indexer == null)
+    const env8: hy4_kv.KvEnv = .{
+        .gpa = testing.allocator,
+        .config = tiny_c,
+        .s = .{},
+        .layers = &layers,
+        .head_mix = std.mem.zeroes(@import("hy4_forward_call.zig").fwd.Mix),
+        .keep_hidden = true,
+        .token_map = &.{},
+        .journal_rows_cap = 8,
+    };
+    var env64 = env8;
+    env64.journal_rows_cap = 64;
+    try testing.expectEqual(@as(usize, 8), env8.journalRowsCap());
+    try testing.expectEqual(@as(usize, 64), env64.journalRowsCap());
+    try testing.expect(env8.journals(8));
+    try testing.expect(!env8.journals(9));
+    try testing.expect(env64.journals(64));
+    try testing.expect(!env64.journals(65));
+
+    const states: [hy4_config.max_layers]hy4_kv.LayerState = @splat(.empty);
+    const key_j: [hy4_config.max_layers]?@import("../tensor/api.zig").Arr = @splat(null);
+    const picks_r: [hy4_config.max_layers][2]?@import("../tensor/api.zig").Arr = @splat(.{ null, null });
+    const picks_h: [hy4_config.max_layers]u8 = @splat(0);
+    const pt_f: [hy4_kv.point_slots][hy4_config.max_layers][hy4_kv.point_arrays]?@import("../tensor/api.zig").Arr = @splat(@splat(@splat(null)));
+    const pt_h: [hy4_kv.point_slots]?@import("../tensor/api.zig").Arr = @splat(null);
+    const pt_t: [hy4_kv.point_slots]u32 = @splat(0);
+    const dummy_hist: [132]u32 = @splat(0);
+    const req_c: hy4_kv.ReqConst = .{
+        .state = &states,
+        .history = &dummy_hist,
+        .pos = 132,
+        .kv = kv_quant.KVQuantConfig.symI8(),
+        .rows_streams = .{ .ctx = @ptrFromInt(0x1000) },
+        .key_journal = &key_j,
+        .picks_rows = &picks_r,
+        .picks_held = &picks_h,
+        .journal_pos = 100,
+        .journal_rows = 32,
+        .marked = true,
+        .epoch = 1,
+        .point_fixed = &pt_f,
+        .point_hidden = &pt_h,
+        .point_take = &pt_t,
+    };
+    const mark: hy4_kv.Mark = .{ .pos = 100, .epoch = 1, .hidden = true, .span = 32 };
+    try testing.expect(!hy4_kv.keepRowsApplies(env8, req_c, &mark, 16));
+    try testing.expect(hy4_kv.keepRowsApplies(env64, req_c, &mark, 16));
+}
+
+test "hy4flash coolerGap and parseConfig: admit Hy4.1 STQ/BF16 and refuse affine, MXFP4, non-STQ, and legacy Hy4 configs" {
+    const cooler_side = @import("../cooler_side.zig");
+    const hy4_arch = @import("arch.zig");
+    const model_parse = @import("../model_parse.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
+
+    // 1. coolerGap admits Hy4.1 STQ (with STQ codebook) and BF16 checkpoints.
+    const stq: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .pair1 };
+    try testing.expect(cooler_side.formatGap(&stq) == null);
+    const stq_spec1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
+    try testing.expect(cooler_side.formatGap(&stq_spec1) == null);
+    const stq_std1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .std1 };
+    try testing.expect(cooler_side.formatGap(&stq_std1) == null);
+    const bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+    try testing.expect(cooler_side.formatGap(&bf16) == null);
+
+    // 2. coolerGap refuses affine/MXFP4/MXFP8 quantization, per-tensor overrides, non-STQ codebooks, and unsupported layouts.
+    const affine4: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_bits = 4 };
+    try testing.expect(cooler_side.formatGap(&affine4) != null);
+    const mxfp4: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .mxfp4_individual, .quant_bits = 4 };
+    try testing.expect(cooler_side.formatGap(&mxfp4) != null);
+    const mxfp4_nobits: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_mode = .mxfp4 };
+    try testing.expect(cooler_side.formatGap(&mxfp4_nobits) != null);
+    const mxfp8_nobits: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_mode = .mxfp8 };
+    try testing.expect(cooler_side.formatGap(&mxfp8_nobits) != null);
+    const override_only: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_overrides_hash = 1 };
+    try testing.expect(cooler_side.formatGap(&override_only) != null);
+    const exl3_exp: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .mcg };
+    try testing.expect(cooler_side.formatGap(&exl3_exp) != null);
+    const exl3_mul1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .mul1 };
+    try testing.expect(cooler_side.formatGap(&exl3_mul1) != null);
+    const exl3_alpha: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .alpha };
+    try testing.expect(cooler_side.formatGap(&exl3_alpha) != null);
+    const exl3_trunk: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .trunk_quant = .{ .codebook = .mcg } };
+    try testing.expect(cooler_side.formatGap(&exl3_trunk) != null);
+    const indiv_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_individual };
+    try testing.expect(cooler_side.formatGap(&indiv_bf16) != null);
+
+    // 3. parseConfig admits valid mixed-rate STQ blocks (with tile_order) and refuses non-STQ codebooks,
+    //    bad tile_order, HF quantization_config, and legacy Hy4 (non-Hy4.1) configs.
+    const parsed_rel = try std.json.parseFromSlice(std.json.Value, testing.allocator, hy4_config.release_config, .{});
+    defer parsed_rel.deinit();
+    const rel_root = parsed_rel.value.object;
+    const rel_text = rel_root.get("text_config").?.object;
+
+    // Valid mixed-rate PAIR1 W16+18 expert_quant (with pair_major tile_order) + SPEC1 trunk_quant succeeds.
+    {
+        var stq_root = try rel_root.clone(testing.allocator);
+        defer stq_root.deinit(testing.allocator);
+        const good_eq = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":\"16+18\",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}", .{});
+        defer good_eq.deinit();
+        const good_tq = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}", .{});
+        defer good_tq.deinit();
+        try stq_root.put(testing.allocator, "expert_quant", good_eq.value);
+        try stq_root.put(testing.allocator, "trunk_quant", good_tq.value);
+        var cfg_ok: ModelConfig = .{};
+        try hy4_arch.parseConfig(&cfg_ok, stq_root, rel_text);
+        try testing.expect(cooler_side.formatGap(&cfg_ok) == null);
+    }
+
+    // Invalid expert_quant tile_order is refused at parseConfig time.
+    {
+        var bad_to_root = try rel_root.clone(testing.allocator);
+        defer bad_to_root.deinit(testing.allocator);
+        const bad_to = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"tile_order\":\"pack\",\"format\":\"stq\",\"k\":4,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}", .{});
+        defer bad_to.deinit();
+        try bad_to_root.put(testing.allocator, "expert_quant", bad_to.value);
+        var cfg_bad_to: ModelConfig = .{};
+        try expectError(error.TrellisTileOrderUnsupported, hy4_arch.parseConfig(&cfg_bad_to, bad_to_root, rel_text));
+    }
+
+    // Non-STQ expert_quant (EXL3 mcg/mul1/alpha) and trunk_quant are refused at parseConfig time.
+    for ([_][]const u8{
+        "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}",
+        "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mul1\",\"window\":16}",
+        "{\"format\":\"exl3\",\"k\":2,\"codebook\":\"alpha\",\"window\":15}",
+    }) |bad_json| {
+        const bad_q = try std.json.parseFromSlice(std.json.Value, testing.allocator, bad_json, .{});
+        defer bad_q.deinit();
+        var bad_exp_root = try rel_root.clone(testing.allocator);
+        defer bad_exp_root.deinit(testing.allocator);
+        try bad_exp_root.put(testing.allocator, "expert_quant", bad_q.value);
+        var cfg_bad_exp: ModelConfig = .{};
+        try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_bad_exp, bad_exp_root, rel_text));
+
+        var bad_trunk_root = try rel_root.clone(testing.allocator);
+        defer bad_trunk_root.deinit(testing.allocator);
+        try bad_trunk_root.put(testing.allocator, "trunk_quant", bad_q.value);
+        var cfg_bad_trunk: ModelConfig = .{};
+        try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_bad_trunk, bad_trunk_root, rel_text));
+    }
+
+    // HF quantization_config (e.g. FP8/MXFP4/AWQ without `quantization`) is refused cleanly by coolerGap.
+    {
+        var qcfg_root = try rel_root.clone(testing.allocator);
+        defer qcfg_root.deinit(testing.allocator);
+        const qc = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"quant_method\":\"fp8\"}", .{});
+        defer qc.deinit();
+        try qcfg_root.put(testing.allocator, "quantization_config", qc.value);
+        var cfg_qc: ModelConfig = .{};
+        try hy4_arch.parseConfig(&cfg_qc, qcfg_root, rel_text);
+        try testing.expect(cooler_side.formatGap(&cfg_qc) != null);
+    }
+
+    // Legacy Hy4 v4.0 (missing DFly2.1 / Hy4.1 contract fields) is refused with UnsupportedHy4Config.
+    const legacy = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model_type\":\"hy_v4_flash\",\"vocab_size\":120000,\"hidden_size\":3072,\"num_hidden_layers\":32,\"rms_norm_eps\":1e-5,\"max_position_embeddings\":32768,\"bos_token_id\":0,\"eos_token_id\":1,\"pad_token_id\":2,\"hidden_act\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false}", .{});
+    defer legacy.deinit();
+    var cfg_legacy: ModelConfig = .{};
+    try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_legacy, legacy.value.object, legacy.value.object));
+
+    // 4. End-to-end TempDir parseConfig + coolerGap: config-only BF16/STQ and sharded BF16/STQ pass,
+    //    while sharded bf16_individual, contradictory STQ+BF16, and mode-only MXFP4/8 are refused cleanly.
+    const io = testing.io;
+    const a = testing.allocator;
+    const stq_prefix = "{\"expert_quant\":{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":4,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"},\"trunk_quant\":{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"},";
+    const stq_cfg_json = try std.mem.concat(a, u8, &.{ stq_prefix, hy4_config.release_config[1..] });
+    defer a.free(stq_cfg_json);
+
+    // 4a. Config-only BF16 & STQ dirs (no index) both pass.
+    for ([_][]const u8{ hy4_config.release_config, stq_cfg_json }) |cfg_text| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_text });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        var parsed_cfg = try model_parse.parseConfig(io, a, dir);
+        defer parsed_cfg.deinit(a);
+        try testing.expect(cooler_side.formatGap(&parsed_cfg) == null);
+    }
+
+    // Build complete 41-layer (layers 1..41) sharded indices for BF16 fused, STQ pair-major, and BF16 individual.
+    var fused_idx: std.ArrayList(u8) = .empty;
+    defer fused_idx.deinit(a);
+    var stq_idx: std.ArrayList(u8) = .empty;
+    defer stq_idx.deinit(a);
+    var indiv_idx: std.ArrayList(u8) = .empty;
+    defer indiv_idx.deinit(a);
+    try fused_idx.appendSlice(a, "{\"weight_map\":{");
+    try stq_idx.appendSlice(a, "{\"weight_map\":{");
+    try indiv_idx.appendSlice(a, "{\"weight_map\":{");
+    var f_first = true;
+    var s_first = true;
+    var i_first = true;
+    for (1..42) |l| {
+        for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
+            if (!f_first) try fused_idx.append(a, ',');
+            f_first = false;
+            try fused_idx.print(a, "\"model.layers.{d}.mlp.experts.{s}\":\"model.safetensors\"", .{ l, part });
+        }
+        for ([_][]const u8{ "gate", "up", "down" }) |proj| {
+            if (!i_first) try indiv_idx.append(a, ',');
+            i_first = false;
+            try indiv_idx.print(a, "\"model.layers.{d}.mlp.experts.0.{s}_proj.weight\":\"model.safetensors\"", .{ l, proj });
+            for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
+                if (!s_first) try stq_idx.append(a, ',');
+                s_first = false;
+                try stq_idx.print(a, "\"model.layers.{d}.mlp.switch_mlp.{s}_proj.g0.{s}\":\"model.safetensors\"", .{ l, proj, leaf });
+            }
+        }
+    }
+    try fused_idx.appendSlice(a, "}}");
+    try stq_idx.appendSlice(a, "}}");
+    try indiv_idx.appendSlice(a, "}}");
+
+    // 4b. Sharded BF16 fused + release config -> passes; sharded STQ pair_major + STQ config -> passes.
+    for ([_]struct { cfg: []const u8, idx: []const u8, want_gap: bool }{
+        .{ .cfg = hy4_config.release_config, .idx = fused_idx.items, .want_gap = false },
+        .{ .cfg = stq_cfg_json, .idx = stq_idx.items, .want_gap = false },
+        // Sharded bf16_individual index -> refused cleanly by coolerGap!
+        .{ .cfg = hy4_config.release_config, .idx = indiv_idx.items, .want_gap = true },
+        // Contradictory STQ expert_quant over bf16_fused index -> refused cleanly by coolerGap!
+        .{ .cfg = stq_cfg_json, .idx = fused_idx.items, .want_gap = true },
+    }) |tc| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = tc.cfg });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = tc.idx });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        var parsed_cfg = try model_parse.parseConfig(io, a, dir);
+        defer parsed_cfg.deinit(a);
+        try testing.expectEqual(tc.want_gap, cooler_side.formatGap(&parsed_cfg) != null);
+    }
+}
+
+test "hy4 packed prefill: boundedLiveMatchPos covers >1024 and >64K continuations and caps 1M-tok scan work" {
+    const packed_prefill = @import("hy4_packed_prefill.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const a = testing.allocator;
+
+    // 1. Envelope key differentiates `packed_prefill = false` vs `true`.
+    const mk: manifest.Key = .{ .scope = @splat('b'), .build = @splat('2') };
+    const env_off = hy4_plan.envelopeKey(.{ .manifest_key = mk, .reach = 8192, .joined = 16, .kv = kv_quant.KVQuantConfig.symI8(), .packed_prefill = false });
+    const env_on = hy4_plan.envelopeKey(.{ .manifest_key = mk, .reach = 8192, .joined = 16, .kv = kv_quant.KVQuantConfig.symI8(), .packed_prefill = true });
+    try testing.expect(!std.mem.eql(u8, &env_off, &env_on));
+
+    // 2. 2500-tok continuation over a 2400-tok parked live seat -> exact match at 2400 (delta = 100 <= 1024).
+    const p2500 = try a.alloc(u32, 2500);
+    defer a.free(p2500);
+    for (p2500, 0..) |*t, i| t.* = @intCast(i + 1);
+    const hit_2500 = packed_prefill.boundedLiveMatchPos(p2500[0..2400], 2400, &.{ 1024, 2048 }, p2500, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 2400), hit_2500.match_pos);
+    try testing.expectEqual(@as(usize, 100), p2500.len -| hit_2500.match_pos.?);
+
+    // 3. 70K-tok continuation over a 69_900-tok parked live seat -> match at 69_900 in O(1)+bounded work (<< 70K).
+    const p70k = try a.alloc(u32, 70_000);
+    defer a.free(p70k);
+    for (p70k, 0..) |*t, i| t.* = @intCast((i * 131) ^ 0x55aa);
+    const hit_70k = packed_prefill.boundedLiveMatchPos(p70k[0..69_900], 69_900, &.{ 65_536, 69_200 }, p70k, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 69_900), hit_70k.match_pos);
+    try testing.expect(hit_70k.scanned < 8192);
+
+    // 4. Divergence at 69_500 with rollback point at 69_200 -> falls back to exact rollback point 69_200 (delta 800 <= 1024).
+    const p70k_div = try a.dupe(u32, p70k);
+    defer a.free(p70k_div);
+    p70k_div[69_500] ^= 1;
+    const hit_rb = packed_prefill.boundedLiveMatchPos(p70k[0..69_900], 69_900, &.{ 65_536, 69_200 }, p70k_div, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 69_200), hit_rb.match_pos);
+    try testing.expectEqual(@as(usize, 800), p70k_div.len -| hit_rb.match_pos.?);
+
+    // 5. O(1) fast-reject on 1M-tok mismatched seat (divergent token at `min_pos - 1`) touches <= 6 tokens.
+    const p1m = try a.alloc(u32, 1_000_000);
+    defer a.free(p1m);
+    for (p1m, 0..) |*t, i| t.* = @intCast(i & 0x1ffff);
+    const seat_1m = try a.dupe(u32, p1m[0..999_900]);
+    defer a.free(seat_1m);
+    seat_1m[1_000_000 - 1024 - 1] ^= 0x1;
+    const miss_o1 = packed_prefill.boundedLiveMatchPos(seat_1m, 999_900, &.{}, p1m, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, null), miss_o1.match_pos);
+    try testing.expect(miss_o1.scanned <= 8);
+
+    // 6. Adversarial 1M-tok seat matching all probes but differing at `min_pos - 100` stays strictly bounded (< 5K scans).
+    seat_1m[1_000_000 - 1024 - 1] ^= 0x1;
+    seat_1m[1_000_000 - 1024 - 100] ^= 0x1;
+    const miss_adv = packed_prefill.boundedLiveMatchPos(seat_1m, 999_900, &.{}, p1m, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, null), miss_adv.match_pos);
+    try testing.expect(miss_adv.scanned <= 4096);
+
+    // 7. Budget-skip on an oversized seat charges only the O(1) probe checks, preserving budget for later seats,
+    //    and `bestLiveSeatDelta` picks the deepest matching seat (smallest delta) instead of stopping at the first match.
+    const over_budget = packed_prefill.boundedLiveMatchPos(p2500[0..2400], 2400, &.{}, p2500, 1024, 1000);
+    try testing.expectEqual(@as(?usize, null), over_budget.match_pos);
+    try testing.expect(over_budget.scanned <= 8);
+
+    const seats_multi = [_]packed_prefill.LiveSeatHint{
+        .{ .tokens = p2500[0..1700], .live_pos = 1700, .points = &.{} }, // delta 800
+        .{ .tokens = p2500[0..2400], .live_pos = 2400, .points = &.{} }, // delta 100 (deepest)
+        .{ .tokens = p2500[0..1800], .live_pos = 1800, .points = &.{} }, // shorter than best -> O(1) skip
+    };
+    try testing.expectEqual(@as(?usize, 100), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, packed_prefill.max_hint_scan_tokens));
+    // Budget exhausted while trying to improve on seat 1 still returns seat 0's valid delta (800).
+    try testing.expectEqual(@as(?usize, 800), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, 2000));
+
+    // 8. `bypass` and `read-only` slots never claim parked live seats, so >limit live-seat hinting is declined.
+    const sched_types = @import("../arch/sched_types.zig");
+    var kv_stub: @import("../trunk.zig").KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
+    var moe_off: usize = 0;
+    var req_stub: ?sched_types.NativeRequest = null;
+    var ctx_stub: @import("../trunk.zig").ForwardCtx = undefined;
+    var gen_stub: ?@import("../generate.zig").Generator = null;
+    var cancelled_stub = std.atomic.Value(bool).init(false);
+    var sv: sched_types.SlotConstView = .{
+        .cache = &kv_stub,
+        .moe_seq_offset = &moe_off,
+        .request = &req_stub,
+        .ctx = &ctx_stub,
+        .legacy_gen = &gen_stub,
+        .full_prompt = p2500,
+        .cancelled = &cancelled_stub,
+    };
+    try testing.expect(packed_prefill.liveSeatHintEligible(&sv));
+    sv.no_store_prefix_cache = true;
+    try testing.expect(!packed_prefill.liveSeatHintEligible(&sv));
+    sv.no_store_prefix_cache = false;
+    sv.skip_prefix_cache = true;
+    try testing.expect(!packed_prefill.liveSeatHintEligible(&sv));
 }

@@ -101,6 +101,7 @@ pub const MtpMarkerOpts = struct {
     context_ceiling: u32,
     min_depth: u32,
     max_depth: u32,
+    lookup_max_depth: u32,
 };
 
 pub const WarmMarkerKey = struct {
@@ -146,6 +147,7 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
             .context_ceiling = generate.shared().max_mtp_ctx,
             .min_depth = depth.min,
             .max_depth = depth.max,
+            .lookup_max_depth = depth.lookup_max,
         };
     } else null;
     const warm_bill = if (comptime split.call_model_load_billing_extern)
@@ -1204,6 +1206,7 @@ fn request(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, spec
         .skip_lazy_preforward = spec.drafter == null and !spec.drafter_on,
         .ssm_checkpoint_stride = stride,
         .pinned_prefill_chunk = spec.chunk,
+        .grouped_prefill = false,
         // The load's acceptance rule and tail, as the scheduler hands every request: each is its own graph.
     });
     defer gen.deinit(a);
@@ -1508,6 +1511,7 @@ test "cooler warm: every WarmMarkerKey field and MtpMarkerOpts subfield changes 
             .context_ceiling = 32768,
             .min_depth = 1,
             .max_depth = 4,
+            .lookup_max_depth = 0,
         },
         .bill = 1 << 30,
         .checkpoint_stride = 8192,
@@ -1553,6 +1557,37 @@ test "cooler warm: every WarmMarkerKey field and MtpMarkerOpts subfield changes 
         }
         try t.expect(!std.mem.eql(u8, &h0, &warmMarkerHash(mut)));
     }
+
+    // `warmMarker` reads `depth_bounds.active.lookup_max` when a drafter is present so a manifest
+    // warmed under `--mtp-max-depth 2` is not reused under `--mtp-max-depth 2 --mtp-lookup-max-depth 7`.
+    if (comptime @import("arch/drafter.zig").Drafter.has("qwen4")) {
+        const depth_bounds = @import("mtp_depth_bounds.zig");
+        const saved = depth_bounds.shared().active;
+        defer depth_bounds.shared().active = saved;
+        const cfg: @import("model.zig").ModelConfig = .{
+            .model_type = "qwen4_moe",
+            .vocab_size = 248320,
+            .num_hidden_layers = 40,
+            .full_attention_interval = 4,
+            .linear_num_key_heads = 16,
+            .linear_num_value_heads = 32,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .gdn_state_f32 = true,
+            .prefix_cache = .{ .stamped = true },
+        };
+        const kv: trunk_mod.KVQuantConfig = .dense;
+        const drafter = generate.MtpHeadRef.ofName("qwen4", undefined);
+        depth_bounds.shared().active = .{ .max = 2, .lookup_max = 0 };
+        const m_narrow = warmMarker(base.scope, &cfg, drafter, 512, 512, 513, kv, false);
+        const m_nodrafter_a = warmMarker(base.scope, &cfg, null, 512, 512, 513, kv, false);
+        depth_bounds.shared().active = .{ .max = 2, .lookup_max = 7 };
+        const m_wide = warmMarker(base.scope, &cfg, drafter, 512, 512, 513, kv, false);
+        const m_nodrafter_b = warmMarker(base.scope, &cfg, null, 512, 512, 513, kv, false);
+        try t.expect(!std.mem.eql(u8, &m_narrow, &m_wide));
+        try t.expectEqualSlices(u8, &m_nodrafter_a, &m_nodrafter_b);
+    }
 }
 
 test "cooler_warm: warmImageNeeded and warmSpliceNeeded resolve TP2 via ibv_devices when tp.size is null" {
@@ -1561,6 +1596,7 @@ test "cooler_warm: warmImageNeeded and warmSpliceNeeded resolve TP2 via ibv_devi
         .model_type = "hy_v4_flash",
         .vocab_size = 128000,
         .has_vision = true,
+        .keeps_tower = true,
         .image_token_id = 100,
         .mrope_section = .{ 16, 24, 24 },
     };

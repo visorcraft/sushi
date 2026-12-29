@@ -788,10 +788,11 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
-        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms);
+        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms) or
+            isRequantizedTowerSource(p.key, p.entry.wire_dtype, p.entry.shapeSlice());
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient and !isStackedAffineProjection(p.key, p.entry.dtype)) {
             p.slot = try arena.reserve(nbytes);
             has_deferred_pins = true;
         } else if (transient) {
@@ -973,6 +974,36 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
     return false;
 }
 
+/// Affine projections `trunk_moe` stacks into one bank per layer (including Qwen4 MTP layer 0) and drops:
+/// each in its own pinned region, so the drop returns its pages while unstacked layers stay wired.
+/// Gated by affine wire dtype (`.uint32` packed weights, float `.scales`/`.biases`) so dense BF16 weights
+/// and MXFP `.uint8` scales stay packed in `WeightArena`.
+pub fn isStackedAffineProjection(key_str: []const u8, dtype: mlx.mlx_dtype) bool {
+    const base = if (std.mem.endsWith(u8, key_str, ".weight")) blk: {
+        if (dtype != .uint32) return false;
+        break :blk key_str[0 .. key_str.len - ".weight".len];
+    } else if (std.mem.endsWith(u8, key_str, ".scales")) blk: {
+        if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+        break :blk key_str[0 .. key_str.len - ".scales".len];
+    } else if (std.mem.endsWith(u8, key_str, ".biases")) blk: {
+        if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+        break :blk key_str[0 .. key_str.len - ".biases".len];
+    } else return false;
+    for ([_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.indexer.index_qk_proj",
+    }) |proj| {
+        if (std.mem.endsWith(u8, base, proj)) return true;
+    }
+    return false;
+}
+
 /// Only grouped banks are copied into ragged storage. A plain gate_proj stays live.
 pub fn isGroupedSwitchSource(key_str: []const u8) bool {
     const marker = ".mlp.switch_mlp.";
@@ -995,6 +1026,18 @@ fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtyp
     if (archFusedStreamFoldsNorm(key_str)) return true;
     if (std.mem.endsWith(u8, key_str, "conv1d.weight") and ndim == 3) return true;
     return false;
+}
+
+/// A tower matrix the load requantizes and drops: packed into a shared slab, its bytes would stay held.
+pub fn isRequantizedTowerSource(key: []const u8, wire_dtype: safetensors.WireDtype, dims: []const u64) bool {
+    if (dims.len != 2 or dims[0] == 0 or dims[1] == 0 or @import("vision_common_types.zig").shared().vision_bf16) return false;
+    return towerQuantGroupAtLoad(key, wire_dtype == .bf16, dims) != null;
+}
+
+fn isRequantizedTowerHeaderEntry(key: []const u8, entry: *const safetensors.HeaderEntry) bool {
+    if (entry.shape.len != 2 or entry.shape[0] <= 0 or entry.shape[1] <= 0) return false;
+    const dims = [2]u64{ @intCast(entry.shape[0]), @intCast(entry.shape[1]) };
+    return isRequantizedTowerSource(key, entry.wire_dtype, &dims);
 }
 
 fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const u8, value: mlx.mlx_array) !void {
@@ -1892,10 +1935,11 @@ fn loadSafetensorsFileMode(
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes = p.entry.nbytes;
-        const transient = isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming);
+        const transient = isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming) or
+            isRequantizedTowerHeaderEntry(p.key, p.entry);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient and !isStackedAffineProjection(p.key, p.entry.dtype)) {
             p.slot = try arena.reserve(nbytes);
             has_deferred_pins = true;
         } else if (transient) {
@@ -1964,6 +2008,125 @@ test "grouped switch sources bypass WeightArena even for small scales" {
     try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
+}
+
+test "isRequantizedTowerSource matches bf16 tower matrices, guards degenerate shapes, and honors vision_bf16" {
+    const t = std.testing;
+    const vc = @import("vision_common_types.zig").shared();
+    const saved_vbf16 = vc.vision_bf16;
+    defer vc.vision_bf16 = saved_vbf16;
+    vc.vision_bf16 = false;
+
+    // Negative / degenerate guards hold regardless of which architectures are compiled in.
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 0 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 0, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.norm1.weight", .bf16, &.{64}));
+    try t.expect(!isRequantizedTowerSource("model.visual.patch_embed.proj.weight", .bf16, &.{ 1152, 2, 16, 16, 3 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .f16, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .f32, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.layers.0.self_attn.q_proj.weight", .bf16, &.{ 4096, 2560 }));
+
+    var bad_shape = [_]c_int{ 192, -64 };
+    const bad_hdr: safetensors.HeaderEntry = .{
+        .key = "model.visual.blocks.0.attn.qkv.weight",
+        .wire_dtype = .bf16,
+        .dtype = .bfloat16,
+        .shape = &bad_shape,
+        .offset = 0,
+        .nbytes = 0,
+    };
+    try t.expect(!isRequantizedTowerHeaderEntry(bad_hdr.key, &bad_hdr));
+
+    // Architecture-dependent positive cases (active whenever qwen4 is compiled in).
+    if (towerQuantGroupAtLoad("model.visual.blocks.0.attn.qkv.weight", true, &.{ 192, 64 }) == null) return;
+    try t.expect(isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 64 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.blocks.26.attn.proj.weight", .bf16, &.{ 1152, 1152 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.blocks.3.mlp.linear_fc1.weight", .bf16, &.{ 4304, 1152 }));
+    try t.expect(isRequantizedTowerSource("model.visual.merger.linear_fc1.weight", .bf16, &.{ 4608, 4608 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.merger.linear_fc2.weight", .bf16, &.{ 2560, 4608 }));
+    // Non-64-divisible fc2 stays BF16.
+    try t.expect(!isRequantizedTowerSource("vision_tower.blocks.0.mlp.linear_fc2.weight", .bf16, &.{ 1152, 4304 }));
+
+    var ok_shape = [_]c_int{ 192, 64 };
+    const ok_hdr: safetensors.HeaderEntry = .{
+        .key = "model.visual.blocks.0.attn.qkv.weight",
+        .wire_dtype = .bf16,
+        .dtype = .bfloat16,
+        .shape = &ok_shape,
+        .offset = 0,
+        .nbytes = 24576,
+    };
+    try t.expect(isRequantizedTowerHeaderEntry(ok_hdr.key, &ok_hdr));
+
+    // Under --vision-bf16, tower matrices stay resident and must pack into WeightArena slabs.
+    vc.vision_bf16 = true;
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("vision_tower.merger.linear_fc1.weight", .bf16, &.{ 4608, 4608 }));
+    try t.expect(!isRequantizedTowerHeaderEntry(ok_hdr.key, &ok_hdr));
+}
+
+test "isStackedAffineProjection matches trunk_moe stacked affine tensors and excludes dense BF16, MXFP, STQ, and unstacked keys" {
+    const t = std.testing;
+    const stacked_projs = [_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.indexer.index_qk_proj",
+    };
+    const prefixes = [_][]const u8{
+        "model.layers.0",
+        "language_model.model.layers.3",
+        "language_model.mtp.layers.0",
+    };
+    var buf: [256]u8 = undefined;
+    for (prefixes) |pref| {
+        for (stacked_projs) |proj| {
+            const w_key = try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ pref, proj });
+            try t.expect(isStackedAffineProjection(w_key, .uint32));
+            // Must NOT be transient (stays pinned via ownedRegionDeferredPin if an arch/layer keeps it live).
+            try t.expect(!isTransientLoadedTensor(w_key, 2, .uint32, false));
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32, .uint8, .int8, .uint16 }) |dt| {
+                try t.expect(!isStackedAffineProjection(w_key, dt));
+            }
+            for ([_][]const u8{ ".scales", ".biases" }) |suf| {
+                const sb_key = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pref, proj, suf });
+                for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+                    try t.expect(isStackedAffineProjection(sb_key, dt));
+                }
+                // BF16/F32 affine scales/biases stay pinned; F16 side tensors remain transient (narrowed on load).
+                try t.expect(!isTransientLoadedTensor(sb_key, 2, .bfloat16, false));
+                try t.expect(isTransientLoadedTensor(sb_key, 2, .float16, false));
+                for ([_]mlx.mlx_dtype{ .uint8, .uint32, .uint16 }) |dt| {
+                    try t.expect(!isStackedAffineProjection(sb_key, dt));
+                }
+            }
+            for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suf| {
+                const stq_key = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pref, proj, suf });
+                try t.expect(!isStackedAffineProjection(stq_key, .uint16));
+                try t.expect(!isStackedAffineProjection(stq_key, .float16));
+            }
+        }
+    }
+
+    const kept_keys = [_]struct { key: []const u8, dt: mlx.mlx_dtype }{
+        .{ .key = "model.layers.0.linear_attn.out_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.linear_attn.out_proj.scales", .dt = .bfloat16 },
+        .{ .key = "model.layers.3.self_attn.o_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.3.self_attn.o_proj.biases", .dt = .bfloat16 },
+        .{ .key = "model.layers.0.mlp.shared_expert.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.shared_expert.up_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.up_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.switch_mlp.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "language_model.lm_head.weight", .dt = .uint32 },
+    };
+    for (kept_keys) |item| {
+        try t.expect(!isStackedAffineProjection(item.key, item.dt));
+    }
 }
 
 test "WeightArena.allocateRegionsUnpinned skips mlock, tracks spans/owned_bytes, and restores baseline on release" {
