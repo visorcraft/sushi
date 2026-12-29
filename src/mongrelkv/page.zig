@@ -332,8 +332,9 @@ pub fn rebaseRopeKeysF32(
         .has_k_norm_after_rope = if (has_k_norm_after_rope) 1 else 0,
         .ext_factor = yarn_ext_factor,
     };
-    const st = mk.mk_rope_rebase_keys_f32(
+    const st = mk.mk_rope_rebase_keys_f32_checked(
         if (keys.len == 0) null else keys.ptr,
+        keys.len,
         n_vecs,
         delta_pos,
         &params,
@@ -370,7 +371,7 @@ pub fn stageVerifiedPage(
         if (verified.system_prompt_sha256) |*s| s else null,
         if (verified.vo_basis_sha256) |*b| b else null,
         opts.pos_offset,
-    );
+    ) catch return error.DecodeFailed;
     var staged = switch (fmt) {
         .mkkv => try stageMkkv(allocator, verified, geo, opts, salt),
         .mhsp => try stageMhsp(allocator, verified, geo, opts, salt),

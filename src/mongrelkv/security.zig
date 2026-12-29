@@ -252,8 +252,25 @@ fn tryReadConfinedSibling(
 }
 
 /// Strictly parse `base_fingerprint` JSON object (`spec/SECURITY.md` §2.2).
-/// Rejects non-boolean `is_oscar_rv_folded` (e.g. `"false"` string) and unknown schemas.
+/// Enforces closed schema (rejects unknown keys), rejects non-boolean `is_oscar_rv_folded`,
+/// and validates schemas and hex digests.
 pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFingerprint {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        var ok = false;
+        inline for (.{
+            "schema",          "base_model_name_or_path", "vo_basis_sha256",
+            "is_oscar_rv_folded", "rotation_kind",        "rotation_layers",
+            "rotation_sha256",
+        }) |allowed| {
+            if (std.mem.eql(u8, k, allowed)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return error.InvalidBaseFingerprint;
+    }
     var out: BaseFingerprint = .{};
     if (obj.get("schema")) |v| switch (v) {
         .null => {},
@@ -286,6 +303,16 @@ pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFin
     if (obj.get("rotation_kind")) |v| switch (v) {
         .null => {},
         .string => |s| out.rotation_kind = s,
+        else => return error.InvalidBaseFingerprint,
+    };
+    if (obj.get("rotation_layers")) |v| switch (v) {
+        .null => {},
+        .array => |arr| {
+            for (arr.items) |elem| {
+                if (elem != .integer) return error.InvalidBaseFingerprint;
+                _ = std.math.cast(u32, elem.integer) orelse return error.InvalidBaseFingerprint;
+            }
+        },
         else => return error.InvalidBaseFingerprint,
     };
     if (obj.get("rotation_sha256")) |v| switch (v) {
@@ -326,7 +353,8 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
     if (parsed.value != .object) return error.InvalidManifestJson;
     const obj = parsed.value.object;
 
-    // Closed schema (`spec/SECURITY.md` §1.2): reject any unknown top-level key or unsigned alias.
+    // Closed schema (`spec/SECURITY.md` §1.2, matching canonical `mk_manifest_field_index` 42-field set):
+    // reject any unknown top-level key or unsigned alias.
     var it = obj.iterator();
     while (it.next()) |kv| {
         const k = kv.key_ptr.*;
@@ -340,10 +368,12 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
             "representation_kind",    "model_fingerprint",     "adapter_fingerprint",
             "layer_set",              "shape",                 "dtype",
             "quantization",           "position_contract",     "payload_reference",
-            "checksum",               "manifest_hmac_hex",     "enable_thinking",
-            "system_prompt_sha256",   "prefix_token_sha256",   "captured_token_origin",
-            "ordered_revision",       "chunk_layout_unknown",  "chunk_spans",
-            "base_fingerprint",
+            "checksum",               "manifest_hmac_hex",     "manifest_schema",
+            "ordered_revisions",      "prefix_token_sha256",   "n_pos",
+            "tmax",                   "enable_thinking",       "separator",
+            "family",                 "question_sha256",       "system_prompt_sha256",
+            "chunk_spans",            "rank0_chunk_id",        "chunk_layout_unknown",
+            "constituent_memory_ids", "captured_token_origin", "base_fingerprint",
         }) |allowed| {
             if (std.mem.eql(u8, k, allowed)) {
                 ok = true;
@@ -352,6 +382,48 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
         }
         if (!ok) return error.InvalidManifestJson;
     }
+
+    // Closed nested schemas for `ordered_revisions` and `chunk_spans`.
+    if (obj.get("ordered_revisions")) |v| switch (v) {
+        .null => {},
+        .array => |arr| {
+            for (arr.items) |elem| {
+                if (elem != .object) return error.InvalidManifestJson;
+                var rit = elem.object.iterator();
+                while (rit.next()) |rkv| {
+                    var rok = false;
+                    inline for (.{ "memory_id", "revision_id", "lineage_id", "content_hash", "valid_from_ts", "valid_to_ts", "repo_id" }) |ak| {
+                        if (std.mem.eql(u8, rkv.key_ptr.*, ak)) {
+                            rok = true;
+                            break;
+                        }
+                    }
+                    if (!rok) return error.InvalidManifestJson;
+                }
+            }
+        },
+        else => return error.InvalidManifestJson,
+    };
+    if (obj.get("chunk_spans")) |v| switch (v) {
+        .null => {},
+        .array => |arr| {
+            for (arr.items) |elem| {
+                if (elem != .object) return error.InvalidManifestJson;
+                var sit = elem.object.iterator();
+                while (sit.next()) |skv| {
+                    var sok = false;
+                    inline for (.{ "id", "start", "end" }) |ak| {
+                        if (std.mem.eql(u8, skv.key_ptr.*, ak)) {
+                            sok = true;
+                            break;
+                        }
+                    }
+                    if (!sok) return error.InvalidManifestJson;
+                }
+            }
+        },
+        else => return error.InvalidManifestJson,
+    };
 
     var info: ManifestInfo = .{};
     if (obj.get("enable_thinking")) |v| switch (v) {
@@ -564,32 +636,58 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory, automatically discovering and verifying
-/// its confined companion `.manifest.json` and `.raw` sidecars under `policy`.
+/// Load a MongrelKV page from an allowlisted directory using canonical single-dirfd
+/// `mk_read_confined_bundle` (`spec/SECURITY.md` §4 TOCTOU-free sidecar discovery:
+/// reads page, sibling `.raw`, and `<stem>.manifest.json` or `<leaf>.manifest.json`
+/// from the SAME pinned parent `dir_fd`).
 pub fn loadConfinedPage(
     allocator: std.mem.Allocator,
     req_path: []const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
-    const read = try readFileConfined(allocator, policy.allowed_dirs, req_path, policy.max_page_bytes);
-    errdefer allocator.free(read.bytes);
+    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
+    try validatePathSyntax(req_path);
+    const max_page = @min(policy.max_page_bytes, MAX_PAGE_BYTES);
+    if (max_page == 0) return error.SizeLimitExceeded;
 
-    const stem = stripKnownPageExt(req_path);
-    const manifest_rel = std.fmt.allocPrint(allocator, "{s}.manifest.json", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(manifest_rel);
-    const raw_rel = std.fmt.allocPrint(allocator, "{s}.raw", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(raw_rel);
+    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
+    defer allocator.free(req_z);
 
-    const manifest_bytes = try tryReadConfinedSibling(allocator, read.root_dir, manifest_rel, policy.max_manifest_bytes);
-    defer if (manifest_bytes) |m| allocator.free(m);
+    var last_err: SecurityError = error.PathEscapesAllowlist;
+    for (policy.allowed_dirs) |root| {
+        if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
+        const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
+        defer allocator.free(root_z);
 
-    const raw_bytes = if (manifest_bytes != null)
-        try tryReadConfinedSibling(allocator, read.root_dir, raw_rel, policy.max_page_bytes)
-    else
-        null;
-    defer if (raw_bytes) |r| allocator.free(r);
+        var bundle: mk.mk_confined_bundle_t = std.mem.zeroes(mk.mk_confined_bundle_t);
+        const st = mk.mk_read_confined_bundle(root_z.ptr, req_z.ptr, max_page, &bundle);
+        if (st == mk.MK_OK) {
+            defer mk.mk_confined_bundle_free(&bundle);
+            const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
+            errdefer allocator.free(page_copy);
+            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
 
-    return verifyPageAndManifest(allocator, read.bytes, manifest_bytes, raw_bytes, policy);
+            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0)
+                bundle.manifest_json[0..bundle.manifest_len]
+            else
+                null;
+            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
+                bundle.raw_bytes[0..bundle.raw_len]
+            else
+                null;
+            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
+        }
+        mk.mk_confined_bundle_free(&bundle);
+        switch (st) {
+            mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
+            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
+            mk.MK_ERR_IO => {
+                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+            },
+            else => last_err = error.FileReadFailed,
+        }
+    }
+    return last_err;
 }
 
 /// Decode and verify an opt-in inline base64 MongrelKV payload (`spec/SECURITY.md` §4).
@@ -621,22 +719,22 @@ pub fn loadInlinePageBase64(
     return verifyPageAndManifest(allocator, buf, manifest_json, raw_bytes, policy);
 }
 
-fn stripKnownPageExt(path: []const u8) []const u8 {
-    for ([_][]const u8{ ".mkkv", ".mhsp", ".chsp" }) |ext| {
-        if (std.mem.endsWith(u8, path, ext)) return path[0 .. path.len - ext.len];
-    }
-    return path;
-}
-
 /// Compute normative multi-tenant prefix-cache isolation salt (`spec/SECURITY.md` §5):
 /// `mongrelkv:<SHA256("mongrelkv:salt_v1:" || tenant_id || "\0" || le32(pos_offset) || "\0" || system_prompt_sha256 || "\0" || base_fingerprint || ("\0" || page_sha256)*)>`
+/// Fails closed if any input contains an embedded NUL byte.
 pub fn computePrefixCacheIsolationSalt(
     tenant_id: []const u8,
     page_sha256s: []const []const u8,
     system_prompt_sha256: ?[]const u8,
     base_fingerprint: ?[]const u8,
     pos_offset: u32,
-) [MONGRELKV_SALT_PREFIX.len + 64]u8 {
+) SecurityError![MONGRELKV_SALT_PREFIX.len + 64]u8 {
+    if (std.mem.indexOfScalar(u8, tenant_id, 0) != null) return error.InvalidPath;
+    if (system_prompt_sha256) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidPath;
+    if (base_fingerprint) |b| if (std.mem.indexOfScalar(u8, b, 0) != null) return error.InvalidPath;
+    for (page_sha256s) |p| {
+        if (std.mem.indexOfScalar(u8, p, 0) != null) return error.InvalidPath;
+    }
     var ctx: mk.mk_sha256_ctx_t = undefined;
     mk.mk_sha256_init(&ctx);
     const domain = "mongrelkv:salt_v1:";

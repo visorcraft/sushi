@@ -475,7 +475,7 @@ test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 neg
     const csg_pages = try a.alloc([]const u8, csg_pages_json.len);
     defer a.free(csg_pages);
     for (csg_pages_json, 0..) |pv, idx| csg_pages[idx] = pv.string;
-    const computed_salt = security.computePrefixCacheIsolationSalt(
+    const computed_salt = try security.computePrefixCacheIsolationSalt(
         csg.get("tenant_id").?.string,
         csg_pages,
         csg.get("system_prompt_sha256").?.string,
@@ -483,6 +483,20 @@ test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 neg
         @intCast(csg.get("pos_offset").?.integer),
     );
     try testing.expectEqualStrings(csg.get("expected_salt").?.string, &computed_salt);
+
+    // Closed-schema check on nested `base_fingerprint` + canonical `manifest_schema`/`ordered_revisions`.
+    try expectError(error.InvalidBaseFingerprint, security.parseManifestJson(a,
+        \\{"base_fingerprint":{"schema":"mindfall.base_vo_fingerprint.v1","extra_bad":true}}
+    ));
+    {
+        const ok_m = try security.parseManifestJson(a,
+            \\{"manifest_schema":2,"family":"qwen4_moe","n_pos":8,"tmax":4096,"ordered_revisions":[{"memory_id":1,"revision_id":1,"lineage_id":1,"content_hash":"","valid_from_ts":0,"valid_to_ts":0,"repo_id":"r"}],"chunk_spans":[{"id":"c0","start":0,"end":4}]}
+        );
+        defer ok_m.parsed.deinit();
+    }
+    try expectError(error.InvalidManifestJson, security.parseManifestJson(a,
+        \\{"chunk_spans":[{"id":"c0","start":0,"end":4,"evil":1}]}
+    ));
 }
 
 test "mongrelkv security: confined POSIX loader rejects empty allowlist, traversal, NUL, symlinks, and FIFOs" {
@@ -572,10 +586,12 @@ test "mongrelkv security: prefix-cache isolation salt and standard spoofing esca
     const pages_a = [_][]const u8{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
     const pages_b = [_][]const u8{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};
 
-    const s1 = security.computePrefixCacheIsolationSalt("tenant-a", &pages_a, "sys1", "fp1", 0);
-    const s2 = security.computePrefixCacheIsolationSalt("tenant-b", &pages_a, "sys1", "fp1", 0);
-    const s3 = security.computePrefixCacheIsolationSalt("tenant-a", &pages_a, "sys1", "fp1", 64);
-    const s4 = security.computePrefixCacheIsolationSalt("tenant-a", &pages_b, "sys1", "fp1", 0);
+    const s1 = try security.computePrefixCacheIsolationSalt("tenant-a", &pages_a, "sys1", "fp1", 0);
+    const s2 = try security.computePrefixCacheIsolationSalt("tenant-b", &pages_a, "sys1", "fp1", 0);
+    const s3 = try security.computePrefixCacheIsolationSalt("tenant-a", &pages_a, "sys1", "fp1", 64);
+    const s4 = try security.computePrefixCacheIsolationSalt("tenant-a", &pages_b, "sys1", "fp1", 0);
+    try expectError(error.InvalidPath, security.computePrefixCacheIsolationSalt("bad\x00tenant", &pages_a, "sys1", "fp1", 0));
+    try expectError(error.InvalidPath, security.computePrefixCacheIsolationSalt("tenant-a", &pages_a, "sys\x00bad", "fp1", 0));
     try testing.expect(std.mem.startsWith(u8, &s1, "mongrelkv:"));
     try testing.expect(!std.mem.eql(u8, &s1, &s2));
     try testing.expect(!std.mem.eql(u8, &s1, &s3));
