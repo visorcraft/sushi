@@ -14,29 +14,50 @@ const log = @import("log.zig");
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 
-/// Convert a finite host FP32 slice to an evaluated Cooler tensor of `target_dtype`.
-fn hostF32ToTensorChecked(
+/// Upload a pre-validated finite host BF16 (`u16`) slice directly as a Cooler `.bfloat16` tensor
+/// (zero FP32 staging copy, zero redundant finiteness scan, zero GPU `astype`, evaluated in batch).
+fn hostBf16ToTensorDeferred(
+    data: []const u16,
+    shape: []const c_int,
+) !mlx.mlx_array {
+    return try mlx.newData(data.ptr, shape, .bfloat16);
+}
+
+/// Upload a pre-validated finite host FP32 slice as a Cooler tensor of `target_dtype`
+/// without per-tensor blocking `mlx_array_eval` (evaluated together in one batched `mlx_eval`).
+fn hostF32ToTensorDeferred(
+    allocator: std.mem.Allocator,
     data: []const f32,
     shape: []const c_int,
     target_dtype: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    for (data) |v| {
-        if (!std.math.isFinite(v)) return error.MongrelKvNonFinite;
-        if (target_dtype == .float16 and @abs(v) > 65504.0) return error.MongrelKvNonFinite;
+    if (target_dtype == .float32) {
+        return try mlx.newData(data.ptr, shape, .float32);
+    }
+    if (target_dtype == .bfloat16) {
+        const bf16_buf = try allocator.alloc(u16, data.len);
+        defer allocator.free(bf16_buf);
+        mongrelkv.page.f32SliceToBf16Checked(data, bf16_buf) catch return error.MongrelKvNonFinite;
+        return try mlx.newData(bf16_buf.ptr, shape, .bfloat16);
+    }
+    if (target_dtype == .float16) {
+        for (data) |v| {
+            if (@abs(v) > 65504.0) return error.MongrelKvNonFinite;
+        }
     }
     const f32_arr = try mlx.newData(data.ptr, shape, .float32);
-    if (target_dtype == .float32) {
-        errdefer _ = mlx.mlx_array_free(f32_arr);
-        try mlx.check(mlx.mlx_array_eval(f32_arr));
-        return f32_arr;
-    }
     defer _ = mlx.mlx_array_free(f32_arr);
     var cast = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(cast);
     try mlx.check(mlx.mlx_astype(&cast, f32_arr, target_dtype, s));
-    try mlx.check(mlx.mlx_array_eval(cast));
     return cast;
+}
+
+fn appendEvalHandle(eval_vec: mlx.mlx_vector_array, arr: mlx.mlx_array) !void {
+    if (arr.ctx != null) {
+        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, arr));
+    }
 }
 
 fn freeQsaFields(dst: *SSMCacheEntry) void {
@@ -158,21 +179,29 @@ pub fn hydrateBuffers(
         _ = mlx.mlx_array_free(gpu_ple);
     };
 
+    const eval_vec = mlx.mlx_vector_array_new();
+    if (eval_vec.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+
     for (staged.kv_layers, 0..) |l, i| {
         const sh = [_]c_int{ 1, @intCast(l.n_kv_heads), @intCast(l.n_tokens), @intCast(l.head_dim) };
         gpu_kv[i].layer_id = l.layer_id;
-        gpu_kv[i].k = try hostF32ToTensorChecked(l.k_bhtd, &sh, kv_dtype, s);
-        gpu_kv[i].v = try hostF32ToTensorChecked(l.v_bhtd, &sh, kv_dtype, s);
+        gpu_kv[i].k = try hostBf16ToTensorDeferred(l.k_bhtd_bf16, &sh);
+        gpu_kv[i].v = try hostBf16ToTensorDeferred(l.v_bhtd_bf16, &sh);
+        try appendEvalHandle(eval_vec, gpu_kv[i].k);
+        try appendEvalHandle(eval_vec, gpu_kv[i].v);
     }
     for (staged.recurrent_layers, 0..) |r, i| {
         gpu_rec[i].layer_id = r.layer_id;
         if (r.conv_f32.len > 0) {
             const csh = [_]c_int{ 1, @intCast(r.conv_rows), @intCast(r.conv_dim) };
-            gpu_rec[i].conv = try hostF32ToTensorChecked(r.conv_f32, &csh, kv_dtype, s);
+            gpu_rec[i].conv = try hostF32ToTensorDeferred(allocator, r.conv_f32, &csh, kv_dtype, s);
+            try appendEvalHandle(eval_vec, gpu_rec[i].conv);
         }
         if (r.state_f32.len > 0) {
             const ssh = [_]c_int{ 1, @intCast(r.state_d0), @intCast(r.state_d1), @intCast(r.state_d2) };
-            gpu_rec[i].state = try hostF32ToTensorChecked(r.state_f32, &ssh, ssm_dtype, s);
+            gpu_rec[i].state = try hostF32ToTensorDeferred(allocator, r.state_f32, &ssh, ssm_dtype, s);
+            try appendEvalHandle(eval_vec, gpu_rec[i].state);
         }
     }
     for (staged.qsa_indexers, 0..) |q, i| {
@@ -184,17 +213,25 @@ pub fn hydrateBuffers(
             defer if (lin.data.len > 0) allocator.free(lin.data);
             if (lin.rows > 0) {
                 const rsh = [_]c_int{ 1, @intCast(lin.rows), @intCast(q.idx_hd) };
-                gpu_qsa[i].ring = try hostF32ToTensorChecked(lin.data, &rsh, kv_dtype, s);
+                gpu_qsa[i].ring = try hostF32ToTensorDeferred(allocator, lin.data, &rsh, kv_dtype, s);
+                try appendEvalHandle(eval_vec, gpu_qsa[i].ring);
             }
         }
         if (q.pooled_f32.len > 0 and q.idx_hd > 0) {
             const psh = [_]c_int{ 1, @intCast(q.n_pool), @intCast(q.idx_hd) };
-            gpu_qsa[i].pooled = try hostF32ToTensorChecked(q.pooled_f32, &psh, kv_dtype, s);
+            gpu_qsa[i].pooled = try hostF32ToTensorDeferred(allocator, q.pooled_f32, &psh, kv_dtype, s);
+            try appendEvalHandle(eval_vec, gpu_qsa[i].pooled);
         }
     }
     if (staged.ple_conv_f32.len > 0 and staged.ple_conv_rows > 0 and staged.ple_conv_dim > 0) {
         const psh = [_]c_int{ 1, @intCast(staged.ple_conv_rows), @intCast(staged.ple_conv_dim) };
-        gpu_ple = try hostF32ToTensorChecked(staged.ple_conv_f32, &psh, kv_dtype, s);
+        gpu_ple = try hostF32ToTensorDeferred(allocator, staged.ple_conv_f32, &psh, kv_dtype, s);
+        try appendEvalHandle(eval_vec, gpu_ple);
+    }
+
+    // Single batched eval across all staged tensors before atomic Phase-2 commit.
+    if (mlx.mlx_vector_array_size(eval_vec) > 0) {
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
 
     // Phase 2: Atomic commit into live slot KVCache + SSMCacheEntry.

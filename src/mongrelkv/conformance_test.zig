@@ -669,7 +669,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
         } else {
             try testing.expect(!cache.layers[li].initialized);
             try testing.expectEqual(@as(u32, 0), cache.layers[li].offset);
-            try testing.expectEqual(@as(usize, 0), cache.layers[li].k_bhtd.items.len);
+            try testing.expectEqual(@as(usize, 0), cache.layers[li].k_bhtd_bf16.items.len);
         }
     }
 
@@ -736,7 +736,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
         .strict_bolt_geometry = true,
     });
     defer staged_same.deinit();
-    try testing.expectEqualSlices(f32, staged0.kv_layers[0].k_bhtd, staged_same.kv_layers[0].k_bhtd);
+    try testing.expectEqualSlices(u16, staged0.kv_layers[0].k_bhtd_bf16, staged_same.kv_layers[0].k_bhtd_bf16);
 
     var staged_neg = try page_mod.stageVerifiedPage(a, &vp_orig64, &geo, .{
         .pos_offset = 0,
@@ -744,7 +744,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
         .strict_bolt_geometry = true,
     });
     defer staged_neg.deinit();
-    try testing.expect(!std.mem.eql(f32, staged0.kv_layers[0].k_bhtd, staged_neg.kv_layers[0].k_bhtd));
+    try testing.expect(!std.mem.eql(u16, staged0.kv_layers[0].k_bhtd_bf16, staged_neg.kv_layers[0].k_bhtd_bf16));
 }
 
 test "mongrelkv hydration: circular QSA ring linearization and exact PLE ngram tail extraction" {
@@ -1105,5 +1105,316 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         try testing.expect(prep.?.staged.sparse_swa_compacted);
         try testing.expect(prep.?.staged.cache_variant != 0);
         try testing.expect(std.mem.startsWith(u8, &prep.?.staged.isolation_salt, "mongrelkv:"));
+    }
+}
+
+test "mongrelkv perf parity: stdlib SHA-256, CRC32, and combined checksum match canonical mongrelkv.h bit-for-bit" {
+    const a = testing.allocator;
+    const sizes = [_]usize{ 0, 1, 7, 31, 63, 64, 65, 1024, 65537 };
+    for (sizes) |sz| {
+        const buf = try a.alloc(u8, sz);
+        defer a.free(buf);
+        for (buf, 0..) |*b, idx| b.* = @truncate((idx *% 131) +% 17);
+
+        const c_crc = mk.mk_crc32(if (buf.len == 0) null else buf.ptr, buf.len);
+        try testing.expectEqual(c_crc, security.computeCrc32(buf));
+
+        var c_dig: [32]u8 = undefined;
+        mk.mk_sha256(if (buf.len == 0) null else buf.ptr, buf.len, &c_dig);
+        var c_hex: [65]u8 = undefined;
+        mk.mk_hex_encode(&c_dig, 32, &c_hex);
+        const zig_hex = security.computeSha256Hex(buf);
+        try testing.expectEqualStrings(c_hex[0..64], &zig_hex);
+
+        const raw = "raw-sidecar-bytes-123";
+        var c_comb: [32]u8 = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_combined_page_checksum(
+            raw.ptr,
+            raw.len,
+            if (buf.len == 0) null else buf.ptr,
+            buf.len,
+            &c_comb,
+        ));
+        mk.mk_hex_encode(&c_comb, 32, &c_hex);
+        const zig_comb = try security.computeCombinedChecksumHex(raw, if (buf.len == 0) null else buf);
+        try testing.expectEqualStrings(c_hex[0..64], &zig_comb);
+    }
+}
+
+test "mongrelkv perf parity: fused parallel BF16 staging matches C dequant + RoPE + transpose bit-exact across all MKKV quants & MHSP" {
+    const a = testing.allocator;
+    const geo = boltE4bGeometry();
+
+    // Test multi-layer (4 global layers -> parallel std.Thread path, total_elems > 4096) across:
+    // 1. v1 BF16, 2. v1 INT8_G32, 3. v1 INT4_G32, 4. v2 mixed (l23q8_restq4), both delta_pos=0 and delta_pos=+64/-32!
+    const n_tokens: u32 = 32;
+    const n_kv_heads: u16 = 2;
+    const head_dim: u16 = 512;
+    const elems: usize = @as(usize, n_tokens) * @as(usize, n_kv_heads) * @as(usize, head_dim);
+    const layer_ids = [_]u16{ 5, 11, 17, 23 };
+
+    var k_src: [4][]f32 = undefined;
+    var v_src: [4][]f32 = undefined;
+    for (0..4) |li| {
+        k_src[li] = try a.alloc(f32, elems);
+        v_src[li] = try a.alloc(f32, elems);
+        for (0..elems) |idx| {
+            const x: f32 = @floatFromInt(@as(i32, @intCast((idx *% 37 +% li *% 97) % 1021)) - 510);
+            k_src[li][idx] = x * 0.0045;
+            v_src[li][idx] = -x * 0.0038 + 0.07;
+        }
+    }
+    defer for (0..4) |li| {
+        a.free(k_src[li]);
+        a.free(v_src[li]);
+    };
+
+    const Case = struct {
+        is_v2: bool,
+        quants: [4]mk.mk_mkkv_quant_t,
+        pos_offset: u32,
+        origin: u32,
+    };
+    const cases = [_]Case{
+        .{ .is_v2 = false, .quants = .{ mk.MK_MKKV_QUANT_BF16, mk.MK_MKKV_QUANT_BF16, mk.MK_MKKV_QUANT_BF16, mk.MK_MKKV_QUANT_BF16 }, .pos_offset = 0, .origin = 0 },
+        .{ .is_v2 = false, .quants = .{ mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_INT8_G32 }, .pos_offset = 0, .origin = 0 },
+        .{ .is_v2 = false, .quants = .{ mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32 }, .pos_offset = 0, .origin = 0 },
+        .{ .is_v2 = true, .quants = .{ mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT8_G32 }, .pos_offset = 0, .origin = 0 },
+        .{ .is_v2 = true, .quants = .{ mk.MK_MKKV_QUANT_BF16, mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT8_G32 }, .pos_offset = 64, .origin = 0 },
+        .{ .is_v2 = true, .quants = .{ mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT4_G32, mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_BF16 }, .pos_offset = 16, .origin = 48 },
+    };
+
+    const ref_k_thd = try a.alloc(f32, elems);
+    defer a.free(ref_k_thd);
+    const ref_v_thd = try a.alloc(f32, elems);
+    defer a.free(ref_v_thd);
+    const ref_k_bhtd = try a.alloc(f32, elems);
+    defer a.free(ref_k_bhtd);
+    const ref_v_bhtd = try a.alloc(f32, elems);
+    defer a.free(ref_v_bhtd);
+    const ref_k_bf16 = try a.alloc(u16, elems);
+    defer a.free(ref_k_bf16);
+    const ref_v_bf16 = try a.alloc(u16, elems);
+    defer a.free(ref_v_bf16);
+
+    for (cases) |tc| {
+        var layers_in: [4]mk.mk_mkkv_layer_input_t = undefined;
+        for (0..4) |li| {
+            layers_in[li] = .{
+                .layer_id = layer_ids[li],
+                .is_global = 1,
+                .head_dim = head_dim,
+                .quant = tc.quants[li],
+                .k_f32 = k_src[li].ptr,
+                .v_f32 = v_src[li].ptr,
+            };
+        }
+        var raw_ptr: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        const enc_st = if (tc.is_v2)
+            mk.mk_mkkv_encode_v2(mk.MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads, &layers_in, layers_in.len, 1, &raw_ptr, &raw_len)
+        else
+            mk.mk_mkkv_encode_v1(mk.MK_SCOPE_FA_5_11_17_23, tc.quants[0], n_tokens, n_kv_heads, &layers_in, layers_in.len, 1, &raw_ptr, &raw_len);
+        try testing.expectEqual(@as(c_int, mk.MK_OK), enc_st);
+        defer mk.mk_free(raw_ptr);
+
+        const blob = raw_ptr.?[0..raw_len];
+        const sha = security.computeSha256Hex(blob);
+        const crc = security.computeCrc32(blob);
+        var vp: security.VerifiedPage = .{
+            .bytes = blob,
+            .crc32 = crc,
+            .sha256_hex = sha,
+            .captured_token_origin = tc.origin,
+        };
+
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &geo, .{
+            .pos_offset = tc.pos_offset,
+            .tenant_id = "parity-tenant",
+            .strict_bolt_geometry = true,
+        });
+        defer staged.deinit();
+
+        // Verify pinned wire TOCTOU integrity check (O(1))
+        try staged.verifyStagedIntegrity(&sha, crc);
+        try expectError(error.ToctouMismatch, staged.verifyStagedIntegrity(&sha, crc ^ 1));
+        var bad_sha = sha;
+        bad_sha[0] = if (bad_sha[0] == 'a') 'b' else 'a';
+        try expectError(error.ToctouMismatch, staged.verifyStagedIntegrity(&bad_sha, crc));
+
+        // Compare bit-for-bit against reference C dequant + RoPE + transpose + RNE BF16!
+        var c_page: mk.mk_mkkv_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_parse(blob.ptr, blob.len, 1, &c_page));
+        defer mk.mk_mkkv_page_free(&c_page);
+
+        const delta_pos: i64 = @as(i64, tc.pos_offset) - @as(i64, tc.origin);
+        for (0..4) |li| {
+            try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&c_page, li, ref_k_thd.ptr, ref_v_thd.ptr, elems));
+            if (delta_pos != 0) {
+                const lspec = geo.layerSpec(layer_ids[li]);
+                try page_mod.rebaseRopeKeysF32(
+                    ref_k_thd,
+                    @as(usize, n_tokens) * @as(usize, n_kv_heads),
+                    delta_pos,
+                    lspec.rope_style,
+                    head_dim,
+                    lspec.rope_dim,
+                    lspec.rope_base,
+                    lspec.freq_scale,
+                    lspec.has_k_norm_after_rope,
+                    lspec.yarn_ext_factor,
+                );
+            }
+            try page_mod.transposeThdToBhtdChecked(ref_k_thd, ref_k_bhtd, n_tokens, n_kv_heads, head_dim);
+            try page_mod.transposeThdToBhtdChecked(ref_v_thd, ref_v_bhtd, n_tokens, n_kv_heads, head_dim);
+            try page_mod.f32SliceToBf16Checked(ref_k_bhtd, ref_k_bf16);
+            try page_mod.f32SliceToBf16Checked(ref_v_bhtd, ref_v_bf16);
+
+            try testing.expectEqualSlices(u16, ref_k_bf16, staged.kv_layers[li].k_bhtd_bf16);
+            try testing.expectEqualSlices(u16, ref_v_bf16, staged.kv_layers[li].v_bhtd_bf16);
+        }
+    }
+
+    // Also verify MHSP Q8_0 and F16 fixtures match C dequant + transpose + RNE BF16 bit-exact!
+    const dir = (try findConformanceDir(a)) orelse return;
+    defer a.free(dir);
+    const mhsp_paths = [_][]const u8{
+        "positive/mhsp_v1.mhsp",
+        "positive/mhsp_v2_int8_g32.mhsp",
+        "positive/mhsp_v2_bf16.mhsp",
+    };
+    const hybrid_geo: mongrelkv.ModelGeometry = .{ .arch = .hybrid_mhsp, .model_type = "hybrid_mhsp" };
+    for (mhsp_paths) |rel| {
+        const raw = try readLocalFile(a, dir, rel);
+        defer a.free(raw);
+        var vp: security.VerifiedPage = .{
+            .bytes = raw,
+            .crc32 = security.computeCrc32(raw),
+            .sha256_hex = security.computeSha256Hex(raw),
+        };
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &hybrid_geo, .{});
+        defer staged.deinit();
+
+        var c_mhsp: mk.mk_mhsp_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mhsp_decode(raw.ptr, raw.len, &c_mhsp));
+        defer mk.mk_mhsp_page_free(&c_mhsp);
+
+        const kv_elems: usize = @as(usize, c_mhsp.envelope.n_pos) * @as(usize, c_mhsp.header.n_kv_heads) * @as(usize, c_mhsp.header.head_dim);
+        const rk_thd = try a.alloc(f32, kv_elems);
+        defer a.free(rk_thd);
+        const rv_thd = try a.alloc(f32, kv_elems);
+        defer a.free(rv_thd);
+        const rk_bhtd = try a.alloc(f32, kv_elems);
+        defer a.free(rk_bhtd);
+        const rv_bhtd = try a.alloc(f32, kv_elems);
+        defer a.free(rv_bhtd);
+        const rk_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(rk_bf16);
+        const rv_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(rv_bf16);
+
+        var kv_idx: usize = 0;
+        for (0..c_mhsp.n_layer_rows) |ri| {
+            const layer = c_mhsp.layers[ri];
+            if (layer.row.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA and (layer.row.presence & mk.MK_MHSP_PRESENCE_KV) != 0) {
+                try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_hybrid_kv_dequantize(layer.k_bytes, layer.kv_bytes_len, c_mhsp.header.kv_type, c_mhsp.envelope.n_pos, c_mhsp.header.n_kv_heads, c_mhsp.header.head_dim, rk_thd.ptr, kv_elems));
+                try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_hybrid_kv_dequantize(layer.v_bytes, layer.kv_bytes_len, c_mhsp.header.kv_type, c_mhsp.envelope.n_pos, c_mhsp.header.n_kv_heads, c_mhsp.header.head_dim, rv_thd.ptr, kv_elems));
+                try page_mod.transposeThdToBhtdChecked(rk_thd, rk_bhtd, c_mhsp.envelope.n_pos, c_mhsp.header.n_kv_heads, c_mhsp.header.head_dim);
+                try page_mod.transposeThdToBhtdChecked(rv_thd, rv_bhtd, c_mhsp.envelope.n_pos, c_mhsp.header.n_kv_heads, c_mhsp.header.head_dim);
+                try page_mod.f32SliceToBf16Checked(rk_bhtd, rk_bf16);
+                try page_mod.f32SliceToBf16Checked(rv_bhtd, rv_bf16);
+                try testing.expectEqualSlices(u16, rk_bf16, staged.kv_layers[kv_idx].k_bhtd_bf16);
+                try testing.expectEqualSlices(u16, rv_bf16, staged.kv_layers[kv_idx].v_bhtd_bf16);
+                kv_idx += 1;
+            }
+        }
+        try testing.expectEqual(kv_idx, staged.kv_layers.len);
+    }
+}
+
+test "mongrelkv perf negative: BF16 overflow, NaN/Inf, non-canonical INT8, and direct confined bundle sidecars fail closed" {
+    const a = testing.allocator;
+
+    // 1. BF16 conversion rejects NaN, Inf, and finite f32 values that round-overflow to BF16 Inf.
+    try expectError(error.NonFiniteValue, page_mod.f32ToBf16RneFinite(std.math.nan(f32)));
+    try expectError(error.NonFiniteValue, page_mod.f32ToBf16RneFinite(std.math.inf(f32)));
+    try expectError(error.NonFiniteValue, page_mod.f32ToBf16RneFinite(-std.math.inf(f32)));
+    try expectError(error.NonFiniteValue, page_mod.f32ToBf16RneFinite(@bitCast(@as(u32, 0x7F7F_8000))));
+    try expectError(error.NonFiniteValue, page_mod.f16ToF32Finite(0x7C00)); // +Inf
+    try expectError(error.NonFiniteValue, page_mod.f16ToF32Finite(0x7E00)); // NaN
+    try testing.expect(!page_mod.bf16IsFinite(0x7F80));
+    try testing.expect(!page_mod.bf16IsFinite(0xFF80));
+    try testing.expect(!page_mod.bf16IsFinite(0x7FC0));
+    try testing.expect(page_mod.bf16IsFinite(0x7F7F));
+
+    // 2. Direct confined bundle loader: absolute path inside allowlist, symlinked sidecar rejected fail-closed!
+    var pid_buf: [64]u8 = undefined;
+    const base_dir = try std.fmt.bufPrint(&pid_buf, "/tmp/sushi_mk_direct_{d}", .{std.c.getpid()});
+    const base_z = try a.dupeSentinel(u8, base_dir, 0);
+    defer a.free(base_z);
+    _ = std.c.mkdir(base_z.ptr, 0o700);
+    defer {
+        const files = [_][]const u8{ "p.mkkv", "p.manifest.json", "evil_target.json", "leaf.mkkv", "leaf.mkkv.manifest.json" };
+        for (files) |f| {
+            if (std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ base_dir, f }, 0)) |p| {
+                _ = std.c.unlink(p.ptr);
+                a.free(p);
+            } else |_| {}
+        }
+        _ = std.c.rmdir(base_z.ptr);
+    }
+
+    const p_path = try std.fmt.allocPrintSentinel(a, "{s}/p.mkkv", .{base_dir}, 0);
+    defer a.free(p_path);
+    const evil_path = try std.fmt.allocPrintSentinel(a, "{s}/evil_target.json", .{base_dir}, 0);
+    defer a.free(evil_path);
+    const sym_mf = try std.fmt.allocPrintSentinel(a, "{s}/p.manifest.json", .{base_dir}, 0);
+    defer a.free(sym_mf);
+    {
+        const fd = std.c.open(p_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, "MKKV-DATA", 9);
+    }
+    {
+        const fd = std.c.open(evil_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, "{}", 2);
+    }
+    // Load via absolute path inside allowlist succeeds cleanly without sidecar symlink.
+    const dirs = [_][]const u8{base_dir};
+    {
+        var loaded = try security.loadConfinedPage(a, p_path, .{ .allowed_dirs = &dirs });
+        defer loaded.deinit(a);
+        try testing.expectEqualStrings("MKKV-DATA", loaded.bytes);
+        try testing.expect(!loaded.has_manifest);
+    }
+    // Symlinked sidecar manifest MUST fail closed!
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(evil_path.ptr, sym_mf.ptr));
+    try expectError(error.PathEscapesAllowlist, security.loadConfinedPage(a, "p.mkkv", .{ .allowed_dirs = &dirs }));
+
+    // Fallback `<leaf>.manifest.json` discovery works cleanly on direct confined loader.
+    const leaf_path = try std.fmt.allocPrintSentinel(a, "{s}/leaf.mkkv", .{base_dir}, 0);
+    defer a.free(leaf_path);
+    const leaf_mf = try std.fmt.allocPrintSentinel(a, "{s}/leaf.mkkv.manifest.json", .{base_dir}, 0);
+    defer a.free(leaf_mf);
+    {
+        const fd = std.c.open(leaf_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, "MKKV-LEAF", 9);
+    }
+    {
+        const fd = std.c.open(leaf_mf.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, "{\"captured_token_origin\":12}", 28);
+    }
+    {
+        var loaded = try security.loadConfinedPage(a, "leaf.mkkv", .{ .allowed_dirs = &dirs });
+        defer loaded.deinit(a);
+        try testing.expect(loaded.has_manifest);
+        try testing.expectEqual(@as(u32, 12), loaded.captured_token_origin);
     }
 }

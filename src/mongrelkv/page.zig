@@ -3,8 +3,44 @@
 //! Consumes the canonical C11 `mongrelkv.h` library directly (zero duplicated wire codec).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mk = @import("mongrelkv_c");
 const security = @import("security.zig");
+
+/// Returns true iff raw IEEE-754 BF16 bits represent a finite value (not NaN or Inf).
+pub inline fn bf16IsFinite(bits: u16) bool {
+    return (bits & 0x7F80) != 0x7F80;
+}
+
+/// Exact widening conversion from IEEE-754 BF16 bits to FP32.
+pub inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+/// IEEE-754 round-to-nearest-even FP32 -> BF16 conversion, failing closed on non-finite input or BF16 overflow.
+pub inline fn f32ToBf16RneFinite(v: f32) HydrateError!u16 {
+    if (!std.math.isFinite(v)) return error.NonFiniteValue;
+    const bits: u32 = @bitCast(v);
+    const lsb = (bits >> 16) & 1;
+    const rounded = bits +% (0x7FFF + lsb);
+    const bf: u16 = @intCast(rounded >> 16);
+    if (!bf16IsFinite(bf)) return error.NonFiniteValue;
+    return bf;
+}
+
+/// Exact IEEE-754 FP16 bits -> FP32 conversion, failing closed on NaN or Inf.
+pub inline fn f16ToF32Finite(bits: u16) HydrateError!f32 {
+    if ((bits & 0x7C00) == 0x7C00) return error.NonFiniteValue;
+    return @floatCast(@as(f16, @bitCast(bits)));
+}
+
+/// Convert a validated finite FP32 slice to BF16 (RNE) into caller-owned `dst`, rejecting overflow to Inf.
+pub fn f32SliceToBf16Checked(src: []const f32, dst: []u16) HydrateError!void {
+    if (src.len != dst.len) return error.GeometryMismatch;
+    for (src, dst) |v, *out| {
+        out.* = try f32ToBf16RneFinite(v);
+    }
+}
 
 pub const PageFormat = enum {
     mkkv,
@@ -128,19 +164,20 @@ pub const HydrateError = error{
     OutOfMemory,
 };
 
-/// Staged K/V layer in engine `[1, n_kv_heads, n_tokens, head_dim]` contiguous FP32 order.
+/// Staged K/V layer in engine `[1, n_kv_heads, n_tokens, head_dim]` contiguous BF16 (`u16`) order.
+/// Directly matches Cooler's `.bfloat16` KVCache storage (2x smaller than FP32, zero host FP32 cast).
 pub const StagedKvLayer = struct {
     layer_id: u32,
     is_global: bool,
     n_kv_heads: u32,
     n_tokens: u32,
     head_dim: u32,
-    k_bhtd: []f32,
-    v_bhtd: []f32,
+    k_bhtd_bf16: []u16,
+    v_bhtd_bf16: []u16,
 
     pub fn deinit(self: *StagedKvLayer, allocator: std.mem.Allocator) void {
-        allocator.free(self.k_bhtd);
-        allocator.free(self.v_bhtd);
+        allocator.free(self.k_bhtd_bf16);
+        allocator.free(self.v_bhtd_bf16);
     }
 };
 
@@ -175,7 +212,7 @@ pub const StagedRecurrentLayer = struct {
 };
 
 /// Fully decoded, validated, RoPE-rebased, finite CPU-side hydration plan (Phase 1 of two-phase atomic injection).
-/// Also holds scheduler-pinned `page_sha256` + `page_crc32` + staged payload digest for worker-side TOCTOU checks.
+/// Holds scheduler-pinned wire `page_sha256` + `page_crc32` digests for O(1) worker-side TOCTOU checks.
 pub const StagedHydration = struct {
     allocator: std.mem.Allocator,
     format: PageFormat,
@@ -188,7 +225,6 @@ pub const StagedHydration = struct {
     page_sha256: [64]u8,
     isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
     cache_variant: u64,
-    staged_sha256: [64]u8,
 
     kv_layers: []StagedKvLayer = &.{},
     qsa_indexers: []StagedQsaIndexer = &.{},
@@ -222,13 +258,11 @@ pub const StagedHydration = struct {
         self.* = undefined;
     }
 
-    /// Worker-side TOCTOU verification against scheduler-pinned page SHA-256, CRC32, and staged FP32 digest.
+    /// Worker-side TOCTOU verification against scheduler-pinned wire page SHA-256 and CRC32.
     pub fn verifyStagedIntegrity(self: *const StagedHydration, expected_sha256: []const u8, expected_crc32: u32) HydrateError!void {
         if (self.page_crc32 != expected_crc32) return error.ToctouMismatch;
         const ok = security.ctEqHex32(&self.page_sha256, expected_sha256) catch return error.ToctouMismatch;
         if (!ok) return error.ToctouMismatch;
-        const recomputed = computeStagedDigest(self);
-        if (mk.mk_ct_eq(&recomputed, &self.staged_sha256, 64) == 0) return error.ToctouMismatch;
     }
 };
 
@@ -372,13 +406,390 @@ pub fn stageVerifiedPage(
         if (verified.vo_basis_sha256) |*b| b else null,
         opts.pos_offset,
     ) catch return error.DecodeFailed;
-    var staged = switch (fmt) {
+    return switch (fmt) {
         .mkkv => try stageMkkv(allocator, verified, geo, opts, salt),
         .mhsp => try stageMhsp(allocator, verified, geo, opts, salt),
         .chsp => try stageChsp(allocator, verified, geo, opts, salt),
     };
-    staged.staged_sha256 = computeStagedDigest(&staged);
-    return staged;
+}
+
+const MAX_PARALLEL_STAGE_WORKERS: usize = 8;
+const PARALLEL_STAGE_ELEM_THRESHOLD: usize = 4096;
+const ROPE_CHUNK_MAX_FLOATS: usize = 64 * 1024; // 256 KiB L2-resident scratch per worker
+
+inline fn readU16Le(ptr: [*]const u8) u16 {
+    return std.mem.readInt(u16, ptr[0..2], .little);
+}
+
+/// SIMD-accelerated BF16 finite scan + direct copy of `n_u16` little-endian BF16 words.
+fn copyBf16WireRowChecked(src_bytes: [*]const u8, dst_bf16: []u16) HydrateError!void {
+    const n = dst_bf16.len;
+    const VecU16 = @Vector(16, u16);
+    const exp_mask: VecU16 = @splat(0x7F80);
+    var i: usize = 0;
+
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 16 <= n) : (i += 16) {
+            var lane_arr: [16]u16 = undefined;
+            @memcpy(std.mem.asBytes(&lane_arr), src_bytes[i * 2 .. (i + 16) * 2]);
+            const v: VecU16 = lane_arr;
+            if (@reduce(.Or, (v & exp_mask) == exp_mask)) return error.NonFiniteValue;
+            dst_bf16[i..][0..16].* = lane_arr;
+        }
+    }
+    while (i < n) : (i += 1) {
+        const bits = readU16Le(src_bytes + i * 2);
+        if (!bf16IsFinite(bits)) return error.NonFiniteValue;
+        dst_bf16[i] = bits;
+    }
+}
+
+/// Fused single-pass MKKV wire `[T, H, D]` -> transposed `[1, H, T, D]` BF16 (`[]u16`) with
+/// canonical validation and finiteness checks (zero intermediate FP32 buffer).
+fn stageMkkvTensorToBhtdBf16(
+    data: [*c]const u8,
+    data_len: usize,
+    scales_f16: [*c]const u8,
+    scales_len: usize,
+    quant: mk.mk_mkkv_quant_t,
+    n_tokens: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    dst_bhtd: []u16,
+) HydrateError!void {
+    const elems = n_tokens * n_kv_heads * head_dim;
+    if (dst_bhtd.len != elems) return error.GeometryMismatch;
+    if (elems == 0) return;
+    if (data == null and data_len > 0) return error.DecodeFailed;
+    if (scales_f16 == null and scales_len > 0) return error.DecodeFailed;
+
+    if (quant == mk.MK_MKKV_QUANT_BF16) {
+        const exp_bytes = std.math.mul(usize, elems, 2) catch return error.GeometryMismatch;
+        if (data_len != exp_bytes or scales_len != 0) return error.GeometryMismatch;
+        if (n_kv_heads == 1) {
+            try copyBf16WireRowChecked(data, dst_bhtd);
+            return;
+        }
+        for (0..n_tokens) |t| {
+            for (0..n_kv_heads) |h| {
+                const src_off = (t * n_kv_heads + h) * head_dim * 2;
+                const dst_off = (h * n_tokens + t) * head_dim;
+                try copyBf16WireRowChecked(data + src_off, dst_bhtd[dst_off .. dst_off + head_dim]);
+            }
+        }
+        return;
+    }
+
+    if ((head_dim % 32) != 0) return error.GeometryMismatch;
+    const groups_per_vec = head_dim / 32;
+    const n_groups = (n_tokens * n_kv_heads) * groups_per_vec;
+    const exp_scales = std.math.mul(usize, n_groups, 2) catch return error.GeometryMismatch;
+
+    if (quant == mk.MK_MKKV_QUANT_INT8_G32) {
+        if (data_len != elems or scales_len != exp_scales) return error.GeometryMismatch;
+        for (0..n_tokens) |t| {
+            for (0..n_kv_heads) |h| {
+                const vec_idx = t * n_kv_heads + h;
+                const dst_base = (h * n_tokens + t) * head_dim;
+                for (0..groups_per_vec) |g| {
+                    const grp_idx = vec_idx * groups_per_vec + g;
+                    const s_bits = readU16Le(scales_f16 + grp_idx * 2);
+                    if ((s_bits & 0x7C00) == 0x7C00) return error.NonFiniteValue;
+                    if ((s_bits & 0x8000) != 0) return error.DecodeFailed;
+                    const scale = try f16ToF32Finite(s_bits);
+                    const q_base = grp_idx * 32;
+                    const out_base = dst_base + g * 32;
+                    for (0..32) |j| {
+                        const q: i8 = @bitCast(data[q_base + j]);
+                        if (q == std.math.minInt(i8)) return error.DecodeFailed;
+                        if (s_bits == 0 and q != 0) return error.DecodeFailed;
+                        const v: f32 = @as(f32, @floatFromInt(q)) * scale;
+                        dst_bhtd[out_base + j] = try f32ToBf16RneFinite(v);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (quant == mk.MK_MKKV_QUANT_INT4_G32) {
+        if (data_len != elems / 2 or scales_len != exp_scales) return error.GeometryMismatch;
+        for (0..n_tokens) |t| {
+            for (0..n_kv_heads) |h| {
+                const vec_idx = t * n_kv_heads + h;
+                const dst_base = (h * n_tokens + t) * head_dim;
+                for (0..groups_per_vec) |g| {
+                    const grp_idx = vec_idx * groups_per_vec + g;
+                    const s_bits = readU16Le(scales_f16 + grp_idx * 2);
+                    const scale = try f16ToF32Finite(s_bits);
+                    const p_base = grp_idx * 16;
+                    const out_base = dst_base + g * 32;
+                    for (0..16) |b| {
+                        const packed_byte = data[p_base + b];
+                        const lo: i32 = @as(i32, packed_byte & 0x0F) - (if ((packed_byte & 0x08) != 0) @as(i32, 16) else 0);
+                        const hi: i32 = @as(i32, packed_byte >> 4) - (if ((packed_byte & 0x80) != 0) @as(i32, 16) else 0);
+                        const v0: f32 = @as(f32, @floatFromInt(lo)) * scale;
+                        const v1: f32 = @as(f32, @floatFromInt(hi)) * scale;
+                        dst_bhtd[out_base + b * 2] = try f32ToBf16RneFinite(v0);
+                        dst_bhtd[out_base + b * 2 + 1] = try f32ToBf16RneFinite(v1);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    return error.DecodeFailed;
+}
+
+/// Dequantize a contiguous slice of `count_vecs` vectors starting at vector `vec_start` from an MKKV tensor into `out_f32`.
+fn dequantMkkvVecChunkToF32(
+    data: [*c]const u8,
+    data_len: usize,
+    scales_f16: [*c]const u8,
+    scales_len: usize,
+    quant: mk.mk_mkkv_quant_t,
+    head_dim: usize,
+    vec_start: usize,
+    count_vecs: usize,
+    out_f32: []f32,
+) HydrateError!void {
+    const chunk_elems = count_vecs * head_dim;
+    if (out_f32.len < chunk_elems) return error.GeometryMismatch;
+    if (quant == mk.MK_MKKV_QUANT_BF16) {
+        const byte_off = vec_start * head_dim * 2;
+        const byte_len = chunk_elems * 2;
+        if (byte_off + byte_len > data_len or scales_len != 0) return error.GeometryMismatch;
+        for (0..chunk_elems) |i| {
+            const bits = readU16Le(data + byte_off + i * 2);
+            if (!bf16IsFinite(bits)) return error.NonFiniteValue;
+            out_f32[i] = bf16ToF32(bits);
+        }
+        return;
+    }
+    if ((head_dim % 32) != 0) return error.GeometryMismatch;
+    const groups_per_vec = head_dim / 32;
+    const grp_start = vec_start * groups_per_vec;
+    const grp_count = count_vecs * groups_per_vec;
+    if ((grp_start + grp_count) * 2 > scales_len) return error.GeometryMismatch;
+
+    if (quant == mk.MK_MKKV_QUANT_INT8_G32) {
+        if ((grp_start + grp_count) * 32 > data_len) return error.GeometryMismatch;
+        for (0..grp_count) |g| {
+            const grp_idx = grp_start + g;
+            const s_bits = readU16Le(scales_f16 + grp_idx * 2);
+            if ((s_bits & 0x7C00) == 0x7C00) return error.NonFiniteValue;
+            if ((s_bits & 0x8000) != 0) return error.DecodeFailed;
+            const scale = try f16ToF32Finite(s_bits);
+            const q_base = grp_idx * 32;
+            const o_base = g * 32;
+            for (0..32) |j| {
+                const q: i8 = @bitCast(data[q_base + j]);
+                if (q == std.math.minInt(i8)) return error.DecodeFailed;
+                if (s_bits == 0 and q != 0) return error.DecodeFailed;
+                const v: f32 = @as(f32, @floatFromInt(q)) * scale;
+                if (!std.math.isFinite(v)) return error.NonFiniteValue;
+                out_f32[o_base + j] = v;
+            }
+        }
+        return;
+    }
+
+    if (quant == mk.MK_MKKV_QUANT_INT4_G32) {
+        if ((grp_start + grp_count) * 16 > data_len) return error.GeometryMismatch;
+        for (0..grp_count) |g| {
+            const grp_idx = grp_start + g;
+            const s_bits = readU16Le(scales_f16 + grp_idx * 2);
+            const scale = try f16ToF32Finite(s_bits);
+            const p_base = grp_idx * 16;
+            const o_base = g * 32;
+            for (0..16) |b| {
+                const packed_byte = data[p_base + b];
+                const lo: i32 = @as(i32, packed_byte & 0x0F) - (if ((packed_byte & 0x08) != 0) @as(i32, 16) else 0);
+                const hi: i32 = @as(i32, packed_byte >> 4) - (if ((packed_byte & 0x80) != 0) @as(i32, 16) else 0);
+                const v0: f32 = @as(f32, @floatFromInt(lo)) * scale;
+                const v1: f32 = @as(f32, @floatFromInt(hi)) * scale;
+                if (!std.math.isFinite(v0) or !std.math.isFinite(v1)) return error.NonFiniteValue;
+                out_f32[o_base + b * 2] = v0;
+                out_f32[o_base + b * 2 + 1] = v1;
+            }
+        }
+        return;
+    }
+    return error.DecodeFailed;
+}
+
+/// Chunked wire -> L2 scratch FP32 -> canonical FP64 RoPE rebase -> transposed `[1, H, T, D]` BF16 (`[]u16`).
+/// Only invoked when `delta_pos != 0`. Uses caller-provided scratch buffer so worker threads never allocate.
+fn stageMkkvKeyWithChunkedRopeToBhtdBf16(
+    lv: mk.mk_mkkv_layer_view_t,
+    n_tokens: usize,
+    n_kv_heads: usize,
+    lspec: LayerSpec,
+    delta_pos: i64,
+    scratch_f32: []f32,
+    dst_bhtd: []u16,
+) HydrateError!void {
+    const head_dim: usize = lv.head_dim;
+    const total_vecs = n_tokens * n_kv_heads;
+    const elems = total_vecs * head_dim;
+    if (dst_bhtd.len != elems) return error.GeometryMismatch;
+    if (head_dim == 0 or scratch_f32.len < head_dim) return error.GeometryMismatch;
+    const chunk_vecs_cap = scratch_f32.len / head_dim;
+
+    var vec_start: usize = 0;
+    while (vec_start < total_vecs) {
+        const count = @min(chunk_vecs_cap, total_vecs - vec_start);
+        const chunk_slice = scratch_f32[0 .. count * head_dim];
+        try dequantMkkvVecChunkToF32(
+            lv.k_data,
+            lv.k_data_len,
+            lv.k_scales_f16,
+            lv.k_scales_len,
+            lv.quant,
+            head_dim,
+            vec_start,
+            count,
+            chunk_slice,
+        );
+        try rebaseRopeKeysF32(
+            chunk_slice,
+            count,
+            delta_pos,
+            lspec.rope_style,
+            head_dim,
+            lspec.rope_dim,
+            lspec.rope_base,
+            lspec.freq_scale,
+            lspec.has_k_norm_after_rope,
+            lspec.yarn_ext_factor,
+        );
+        for (0..count) |vi| {
+            const global_v = vec_start + vi;
+            const t = global_v / n_kv_heads;
+            const h = global_v % n_kv_heads;
+            const src_off = vi * head_dim;
+            const dst_off = (h * n_tokens + t) * head_dim;
+            for (0..head_dim) |d| {
+                dst_bhtd[dst_off + d] = try f32ToBf16RneFinite(chunk_slice[src_off + d]);
+            }
+        }
+        vec_start += count;
+    }
+}
+
+/// Fused single-pass hybrid (`MHSP`/`CHSP`) wire `[T, H, D]` (`F16` or `Q8_0`) -> transposed `[1, H, T, D]` BF16 (`[]u16`).
+fn stageHybridKvTensorToBhtdBf16(
+    data: [*c]const u8,
+    data_len: usize,
+    kv_type: u8,
+    n_tokens: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    dst_bhtd: []u16,
+) HydrateError!void {
+    const elems = n_tokens * n_kv_heads * head_dim;
+    if (dst_bhtd.len != elems) return error.GeometryMismatch;
+    if (elems == 0) return;
+    if (data == null and data_len > 0) return error.DecodeFailed;
+
+    if (kv_type == mk.MK_HYBRID_KV_F16) {
+        const exp_bytes = std.math.mul(usize, elems, 2) catch return error.GeometryMismatch;
+        if (data_len != exp_bytes) return error.GeometryMismatch;
+        for (0..n_tokens) |t| {
+            for (0..n_kv_heads) |h| {
+                const src_base = (t * n_kv_heads + h) * head_dim * 2;
+                const dst_base = (h * n_tokens + t) * head_dim;
+                for (0..head_dim) |d| {
+                    const v = try f16ToF32Finite(readU16Le(data + src_base + d * 2));
+                    dst_bhtd[dst_base + d] = try f32ToBf16RneFinite(v);
+                }
+            }
+        }
+        return;
+    }
+
+    if (kv_type == mk.MK_HYBRID_KV_Q8_0) {
+        if ((elems % 32) != 0) return error.GeometryMismatch;
+        const n_blocks = elems / 32;
+        const exp_bytes = std.math.mul(usize, n_blocks, 34) catch return error.GeometryMismatch;
+        if (data_len != exp_bytes) return error.GeometryMismatch;
+
+        if ((head_dim % 32) == 0) {
+            const blocks_per_vec = head_dim / 32;
+            for (0..n_tokens) |t| {
+                for (0..n_kv_heads) |h| {
+                    const vec_idx = t * n_kv_heads + h;
+                    const dst_base = (h * n_tokens + t) * head_dim;
+                    for (0..blocks_per_vec) |b| {
+                        const blk_idx = vec_idx * blocks_per_vec + b;
+                        const blk_off = blk_idx * 34;
+                        const scale = try f16ToF32Finite(readU16Le(data + blk_off));
+                        const out_base = dst_base + b * 32;
+                        for (0..32) |j| {
+                            const q: i8 = @bitCast(data[blk_off + 2 + j]);
+                            const v: f32 = @as(f32, @floatFromInt(q)) * scale;
+                            dst_bhtd[out_base + j] = try f32ToBf16RneFinite(v);
+                        }
+                    }
+                }
+            }
+        } else {
+            const token_stride = n_kv_heads * head_dim;
+            for (0..n_blocks) |blk_idx| {
+                const blk_off = blk_idx * 34;
+                const scale = try f16ToF32Finite(readU16Le(data + blk_off));
+                const elem_base = blk_idx * 32;
+                for (0..32) |j| {
+                    const q: i8 = @bitCast(data[blk_off + 2 + j]);
+                    const v: f32 = @as(f32, @floatFromInt(q)) * scale;
+                    const linear = elem_base + j;
+                    const t = linear / token_stride;
+                    const rem = linear % token_stride;
+                    const h = rem / head_dim;
+                    const d = rem % head_dim;
+                    dst_bhtd[(h * n_tokens + t) * head_dim + d] = try f32ToBf16RneFinite(v);
+                }
+            }
+        }
+        return;
+    }
+
+    return error.DecodeFailed;
+}
+
+/// Run `n_items` independent layer jobs across up to `MAX_PARALLEL_STAGE_WORKERS` threads
+/// with work-stealing, guaranteed join-all, and automatic inline fallback when spawning fails
+/// or total work is below `PARALLEL_STAGE_ELEM_THRESHOLD`.
+fn runParallelLayerJobs(
+    n_items: usize,
+    total_elems: usize,
+    worker_count_cap: usize,
+    ctx: anytype,
+    comptime worker_fn: fn (@TypeOf(ctx), usize) void,
+) void {
+    if (n_items == 0) return;
+    if (n_items <= 1 or total_elems < PARALLEL_STAGE_ELEM_THRESHOLD or worker_count_cap <= 1) {
+        worker_fn(ctx, 0);
+        return;
+    }
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const desired = @min(n_items, @min(worker_count_cap, @min(cpu_count, MAX_PARALLEL_STAGE_WORKERS)));
+    if (desired <= 1) {
+        worker_fn(ctx, 0);
+        return;
+    }
+
+    var threads: [MAX_PARALLEL_STAGE_WORKERS - 1]?std.Thread = @splat(null);
+    const spawn_n = desired - 1;
+    for (0..spawn_n) |wi| {
+        threads[wi] = std.Thread.spawn(.{}, worker_fn, .{ ctx, wi + 1 }) catch null;
+    }
+    // Always participate on the calling thread (inline fallback even if every spawn failed).
+    worker_fn(ctx, 0);
+    for (0..spawn_n) |wi| {
+        if (threads[wi]) |t| t.join();
+    }
 }
 
 fn stageMkkv(
@@ -451,52 +862,133 @@ fn stageMkkv(
         allocator.free(kv_layers);
     }
 
+    var max_head_dim: usize = 0;
+    var total_elems: usize = 0;
     for (0..n_layers) |i| {
         const lv = page.layers[i];
         const elems = std.math.mul(usize, @as(usize, page.n_tokens), std.math.mul(usize, @as(usize, page.n_kv_heads), @as(usize, lv.head_dim)) catch return error.GeometryMismatch) catch return error.GeometryMismatch;
-        const k_thd = allocator.alloc(f32, elems) catch return error.OutOfMemory;
-        defer allocator.free(k_thd);
-        const v_thd = allocator.alloc(f32, elems) catch return error.OutOfMemory;
-        defer allocator.free(v_thd);
-
-        const dst = mk.mk_mkkv_dequantize_layer(&page, i, k_thd.ptr, v_thd.ptr, elems);
-        if (dst != mk.MK_OK) return mapCStatus(dst);
-
-        const lspec = geo.layerSpec(lv.layer_id);
-        if (delta_pos != 0) {
-            const n_vecs = @as(usize, page.n_tokens) * @as(usize, page.n_kv_heads);
-            try rebaseRopeKeysF32(
-                k_thd,
-                n_vecs,
-                delta_pos,
-                lspec.rope_style,
-                lv.head_dim,
-                lspec.rope_dim,
-                lspec.rope_base,
-                lspec.freq_scale,
-                lspec.has_k_norm_after_rope,
-                lspec.yarn_ext_factor,
-            );
-        }
-
-        const k_bhtd = allocator.alloc(f32, elems) catch return error.OutOfMemory;
-        errdefer allocator.free(k_bhtd);
-        const v_bhtd = allocator.alloc(f32, elems) catch return error.OutOfMemory;
-        errdefer allocator.free(v_bhtd);
-
-        try transposeThdToBhtdChecked(k_thd, k_bhtd, page.n_tokens, page.n_kv_heads, lv.head_dim);
-        try transposeThdToBhtdChecked(v_thd, v_bhtd, page.n_tokens, page.n_kv_heads, lv.head_dim);
-
+        const k_bhtd_bf16 = allocator.alloc(u16, elems) catch return error.OutOfMemory;
+        errdefer allocator.free(k_bhtd_bf16);
+        const v_bhtd_bf16 = allocator.alloc(u16, elems) catch return error.OutOfMemory;
+        errdefer allocator.free(v_bhtd_bf16);
         kv_layers[i] = .{
             .layer_id = lv.layer_id,
             .is_global = lv.is_global != 0,
             .n_kv_heads = page.n_kv_heads,
             .n_tokens = page.n_tokens,
             .head_dim = lv.head_dim,
-            .k_bhtd = k_bhtd,
-            .v_bhtd = v_bhtd,
+            .k_bhtd_bf16 = k_bhtd_bf16,
+            .v_bhtd_bf16 = v_bhtd_bf16,
         };
         built = i + 1;
+        max_head_dim = @max(max_head_dim, lv.head_dim);
+        total_elems +|= elems;
+    }
+
+    // Pre-allocate per-worker L2-hot FP32 chunk scratch on main thread ONLY when `delta_pos != 0`
+    // so worker threads never call `allocator`.
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const worker_cap = if (n_layers > 1 and total_elems >= PARALLEL_STAGE_ELEM_THRESHOLD)
+        @min(n_layers, @min(cpu_count, MAX_PARALLEL_STAGE_WORKERS))
+    else
+        1;
+    const scratch_floats_per_worker: usize = if (delta_pos != 0 and max_head_dim > 0)
+        @max(max_head_dim, (ROPE_CHUNK_MAX_FLOATS / max_head_dim) * max_head_dim)
+    else
+        0;
+    const rope_scratch: []f32 = if (scratch_floats_per_worker > 0)
+        allocator.alloc(f32, worker_cap * scratch_floats_per_worker) catch return error.OutOfMemory
+    else
+        &.{};
+    defer if (rope_scratch.len > 0) allocator.free(rope_scratch);
+
+    const layer_errs = allocator.alloc(?HydrateError, n_layers) catch return error.OutOfMemory;
+    defer allocator.free(layer_errs);
+    @memset(layer_errs, null);
+
+    var next_idx = std.atomic.Value(usize).init(0);
+    const MkkvWorkCtx = struct {
+        page: *const mk.mk_mkkv_page_t,
+        geo: *const ModelGeometry,
+        delta_pos: i64,
+        kv_layers: []StagedKvLayer,
+        layer_errs: []?HydrateError,
+        rope_scratch: []f32,
+        scratch_stride: usize,
+        next_idx: *std.atomic.Value(usize),
+    };
+    const mkkvWorker = struct {
+        fn run(ctx: *const MkkvWorkCtx, worker_id: usize) void {
+            const n_l: usize = ctx.page.n_layers;
+            const n_tok: usize = ctx.page.n_tokens;
+            const n_kv: usize = ctx.page.n_kv_heads;
+            const my_scratch: []f32 = if (ctx.scratch_stride > 0)
+                ctx.rope_scratch[worker_id * ctx.scratch_stride .. (worker_id + 1) * ctx.scratch_stride]
+            else
+                &.{};
+            while (true) {
+                const i = ctx.next_idx.fetchAdd(1, .monotonic);
+                if (i >= n_l) break;
+                const lv = ctx.page.layers[i];
+                const dst = &ctx.kv_layers[i];
+                const k_res = if (ctx.delta_pos != 0)
+                    stageMkkvKeyWithChunkedRopeToBhtdBf16(
+                        lv,
+                        n_tok,
+                        n_kv,
+                        ctx.geo.layerSpec(lv.layer_id),
+                        ctx.delta_pos,
+                        my_scratch,
+                        dst.k_bhtd_bf16,
+                    )
+                else
+                    stageMkkvTensorToBhtdBf16(
+                        lv.k_data,
+                        lv.k_data_len,
+                        lv.k_scales_f16,
+                        lv.k_scales_len,
+                        lv.quant,
+                        n_tok,
+                        n_kv,
+                        lv.head_dim,
+                        dst.k_bhtd_bf16,
+                    );
+                if (k_res) |_| {} else |err| {
+                    ctx.layer_errs[i] = err;
+                    continue;
+                }
+                const v_res = stageMkkvTensorToBhtdBf16(
+                    lv.v_data,
+                    lv.v_data_len,
+                    lv.v_scales_f16,
+                    lv.v_scales_len,
+                    lv.quant,
+                    n_tok,
+                    n_kv,
+                    lv.head_dim,
+                    dst.v_bhtd_bf16,
+                );
+                if (v_res) |_| {} else |err| {
+                    ctx.layer_errs[i] = err;
+                }
+            }
+        }
+    }.run;
+
+    const work_ctx: MkkvWorkCtx = .{
+        .page = &page,
+        .geo = geo,
+        .delta_pos = delta_pos,
+        .kv_layers = kv_layers,
+        .layer_errs = layer_errs,
+        .rope_scratch = rope_scratch,
+        .scratch_stride = scratch_floats_per_worker,
+        .next_idx = &next_idx,
+    };
+    runParallelLayerJobs(n_layers, total_elems, worker_cap, &work_ctx, mkkvWorker);
+
+    for (layer_errs) |err_opt| {
+        if (err_opt) |err| return err;
     }
 
     const sparse_swa = geo.has_sliding_window and n_layers < geo.num_hidden_layers;
@@ -512,7 +1004,6 @@ fn stageMkkv(
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
         .cache_variant = security.variantFromIsolationSalt(&salt),
-        .staged_sha256 = @splat('0'),
         .kv_layers = kv_layers,
     };
 }
@@ -563,15 +1054,14 @@ fn stageMhsp(
     // `spec/SECURITY.md` §2.3: verify internal provenance `SHA256(le32(tok_hist[0..n_pos])) == envelope.prefix_token_sha256`.
     if (page.tok_hist_len > 0) {
         if (page.tok_hist == null or page.tok_hist_len != page.envelope.n_pos) return error.GeometryMismatch;
-        var pctx: mk.mk_sha256_ctx_t = undefined;
-        mk.mk_sha256_init(&pctx);
+        var pctx = std.crypto.hash.sha2.Sha256.init(.{});
         for (0..page.tok_hist_len) |ti| {
             var le4: [4]u8 = undefined;
             std.mem.writeInt(u32, &le4, @bitCast(page.tok_hist[ti]), .little);
-            mk.mk_sha256_update(&pctx, &le4, 4);
+            pctx.update(&le4);
         }
         var actual_prefix_sha: [32]u8 = undefined;
-        mk.mk_sha256_final(&pctx, &actual_prefix_sha);
+        pctx.final(&actual_prefix_sha);
         if (mk.mk_ct_eq(&actual_prefix_sha, &page.envelope.prefix_token_sha256, 32) == 0) {
             return error.HybridFingerprintMismatch;
         }
@@ -614,6 +1104,15 @@ fn stageMhsp(
     const gdn_c: u32 = 2 * h.gdn_nk * h.gdn_dk + h.gdn_nv * h.gdn_dv;
     const kv_elems: usize = @as(usize, page.envelope.n_pos) * @as(usize, h.n_kv_heads) * @as(usize, h.head_dim);
 
+    const HybridKvJob = struct {
+        k_bytes: [*c]const u8,
+        v_bytes: [*c]const u8,
+        kv_bytes_len: usize,
+        kv_slot_idx: usize,
+    };
+    var kv_jobs: std.ArrayList(HybridKvJob) = .empty;
+    defer kv_jobs.deinit(allocator);
+
     for (0..page.n_layer_rows) |i| {
         const layer = page.layers[i];
         const row = layer.row;
@@ -628,29 +1127,25 @@ fn stageMhsp(
                 return error.GeometryMismatch;
             }
             if ((row.presence & mk.MK_MHSP_PRESENCE_KV) != 0) {
-                const k_thd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-                defer allocator.free(k_thd);
-                const v_thd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-                defer allocator.free(v_thd);
-                const kst = mk.mk_hybrid_kv_dequantize(layer.k_bytes, layer.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, k_thd.ptr, kv_elems);
-                if (kst != mk.MK_OK) return mapCStatus(kst);
-                const vst = mk.mk_hybrid_kv_dequantize(layer.v_bytes, layer.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, v_thd.ptr, kv_elems);
-                if (vst != mk.MK_OK) return mapCStatus(vst);
-
-                const k_bhtd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-                errdefer allocator.free(k_bhtd);
-                const v_bhtd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-                errdefer allocator.free(v_bhtd);
-                try transposeThdToBhtdChecked(k_thd, k_bhtd, page.envelope.n_pos, h.n_kv_heads, h.head_dim);
-                try transposeThdToBhtdChecked(v_thd, v_bhtd, page.envelope.n_pos, h.n_kv_heads, h.head_dim);
+                const k_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
+                errdefer allocator.free(k_bhtd_bf16);
+                const v_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
+                errdefer allocator.free(v_bhtd_bf16);
+                const slot_idx = kv_list.items.len;
                 kv_list.append(allocator, .{
                     .layer_id = row.layer_id,
                     .is_global = true,
                     .n_kv_heads = h.n_kv_heads,
                     .n_tokens = page.envelope.n_pos,
                     .head_dim = h.head_dim,
-                    .k_bhtd = k_bhtd,
-                    .v_bhtd = v_bhtd,
+                    .k_bhtd_bf16 = k_bhtd_bf16,
+                    .v_bhtd_bf16 = v_bhtd_bf16,
+                }) catch return error.OutOfMemory;
+                kv_jobs.append(allocator, .{
+                    .k_bytes = layer.k_bytes,
+                    .v_bytes = layer.v_bytes,
+                    .kv_bytes_len = layer.kv_bytes_len,
+                    .kv_slot_idx = slot_idx,
                 }) catch return error.OutOfMemory;
             }
             if (page.envelope.n_pos > 0 and h.idx_hd > 0 and (row.presence & mk.MK_MHSP_PRESENCE_INDEXER) == 0) {
@@ -698,6 +1193,54 @@ fn stageMhsp(
         }
     }
 
+    if (kv_jobs.items.len > 0) {
+        const kv_errs = allocator.alloc(?HydrateError, kv_jobs.items.len) catch return error.OutOfMemory;
+        defer allocator.free(kv_errs);
+        @memset(kv_errs, null);
+        var next_job = std.atomic.Value(usize).init(0);
+        const MhspKvCtx = struct {
+            jobs: []const HybridKvJob,
+            kv_layers: []StagedKvLayer,
+            errs: []?HydrateError,
+            kv_type: u8,
+            n_pos: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            next_job: *std.atomic.Value(usize),
+        };
+        const mhspKvWorker = struct {
+            fn run(ctx: *const MhspKvCtx, _: usize) void {
+                while (true) {
+                    const ji = ctx.next_job.fetchAdd(1, .monotonic);
+                    if (ji >= ctx.jobs.len) break;
+                    const job = ctx.jobs[ji];
+                    const dst = &ctx.kv_layers[job.kv_slot_idx];
+                    if (stageHybridKvTensorToBhtdBf16(job.k_bytes, job.kv_bytes_len, ctx.kv_type, ctx.n_pos, ctx.n_kv_heads, ctx.head_dim, dst.k_bhtd_bf16)) |_| {} else |err| {
+                        ctx.errs[ji] = err;
+                        continue;
+                    }
+                    if (stageHybridKvTensorToBhtdBf16(job.v_bytes, job.kv_bytes_len, ctx.kv_type, ctx.n_pos, ctx.n_kv_heads, ctx.head_dim, dst.v_bhtd_bf16)) |_| {} else |err| {
+                        ctx.errs[ji] = err;
+                    }
+                }
+            }
+        }.run;
+        const mhsp_ctx: MhspKvCtx = .{
+            .jobs = kv_jobs.items,
+            .kv_layers = kv_list.items,
+            .errs = kv_errs,
+            .kv_type = h.kv_type,
+            .n_pos = page.envelope.n_pos,
+            .n_kv_heads = h.n_kv_heads,
+            .head_dim = h.head_dim,
+            .next_job = &next_job,
+        };
+        runParallelLayerJobs(kv_jobs.items.len, kv_jobs.items.len *| kv_elems, MAX_PARALLEL_STAGE_WORKERS, &mhsp_ctx, mhspKvWorker);
+        for (kv_errs) |err_opt| {
+            if (err_opt) |err| return err;
+        }
+    }
+
     const ple_conv = try dupeFiniteF32(allocator, page.ple_conv, page.ple_conv_len);
     errdefer if (ple_conv.len > 0) allocator.free(ple_conv);
     const nextn = try dupeFiniteF32(allocator, page.last_h_nextn, page.last_h_nextn_len);
@@ -721,7 +1264,6 @@ fn stageMhsp(
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
         .cache_variant = security.variantFromIsolationSalt(&salt),
-        .staged_sha256 = @splat('0'),
         .kv_layers = kv_list.toOwnedSlice(allocator) catch return error.OutOfMemory,
         .qsa_indexers = idx_list.toOwnedSlice(allocator) catch return error.OutOfMemory,
         .recurrent_layers = rec_list.toOwnedSlice(allocator) catch return error.OutOfMemory,
@@ -830,21 +1372,12 @@ fn stageChsp(
     const kv_elems: usize = @as(usize, page.envelope.n_pos) * @as(usize, h.n_kv_heads) * @as(usize, h.head_dim);
     for (0..page.n_attn_layers) |i| {
         const al = page.attn_layers[i];
-        const k_thd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-        defer allocator.free(k_thd);
-        const v_thd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-        defer allocator.free(v_thd);
-        const kst = mk.mk_hybrid_kv_dequantize(al.k_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, k_thd.ptr, kv_elems);
-        if (kst != mk.MK_OK) return mapCStatus(kst);
-        const vst = mk.mk_hybrid_kv_dequantize(al.v_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, v_thd.ptr, kv_elems);
-        if (vst != mk.MK_OK) return mapCStatus(vst);
-
-        const k_bhtd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-        errdefer allocator.free(k_bhtd);
-        const v_bhtd = allocator.alloc(f32, kv_elems) catch return error.OutOfMemory;
-        errdefer allocator.free(v_bhtd);
-        try transposeThdToBhtdChecked(k_thd, k_bhtd, page.envelope.n_pos, h.n_kv_heads, h.head_dim);
-        try transposeThdToBhtdChecked(v_thd, v_bhtd, page.envelope.n_pos, h.n_kv_heads, h.head_dim);
+        const k_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
+        errdefer allocator.free(k_bhtd_bf16);
+        const v_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
+        errdefer allocator.free(v_bhtd_bf16);
+        try stageHybridKvTensorToBhtdBf16(al.k_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, k_bhtd_bf16);
+        try stageHybridKvTensorToBhtdBf16(al.v_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, v_bhtd_bf16);
 
         kv_list.append(allocator, .{
             .layer_id = attn_ids.items[i],
@@ -852,8 +1385,8 @@ fn stageChsp(
             .n_kv_heads = h.n_kv_heads,
             .n_tokens = page.envelope.n_pos,
             .head_dim = h.head_dim,
-            .k_bhtd = k_bhtd,
-            .v_bhtd = v_bhtd,
+            .k_bhtd_bf16 = k_bhtd_bf16,
+            .v_bhtd_bf16 = v_bhtd_bf16,
         }) catch return error.OutOfMemory;
     }
 
@@ -872,7 +1405,6 @@ fn stageChsp(
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
         .cache_variant = security.variantFromIsolationSalt(&salt),
-        .staged_sha256 = @splat('0'),
         .kv_layers = kv_list.toOwnedSlice(allocator) catch return error.OutOfMemory,
         .recurrent_layers = rec_list.toOwnedSlice(allocator) catch return error.OutOfMemory,
         .chsp_rope_dim = h.rope_dim,
@@ -900,40 +1432,4 @@ fn mapCStatus(st: mk.mk_status_t) HydrateError {
         mk.MK_ERR_BAD_HEADER => error.GeometryMismatch,
         else => error.DecodeFailed,
     };
-}
-
-fn updateShaSlice(ctx: *mk.mk_sha256_ctx_t, comptime T: type, slice: []const T) void {
-    if (slice.len == 0) return;
-    const bytes = std.mem.sliceAsBytes(slice);
-    mk.mk_sha256_update(ctx, bytes.ptr, bytes.len);
-}
-
-fn computeStagedDigest(s: *const StagedHydration) [64]u8 {
-    var ctx: mk.mk_sha256_ctx_t = undefined;
-    mk.mk_sha256_init(&ctx);
-    mk.mk_sha256_update(&ctx, &s.page_sha256, 64);
-    mk.mk_sha256_update(&ctx, &s.isolation_salt, s.isolation_salt.len);
-    for (s.kv_layers) |l| {
-        updateShaSlice(&ctx, f32, l.k_bhtd);
-        updateShaSlice(&ctx, f32, l.v_bhtd);
-    }
-    for (s.qsa_indexers) |q| {
-        updateShaSlice(&ctx, f32, q.ring_f32);
-        updateShaSlice(&ctx, f32, q.pooled_f32);
-    }
-    for (s.recurrent_layers) |r| {
-        updateShaSlice(&ctx, f32, r.conv_f32);
-        updateShaSlice(&ctx, f32, r.state_f32);
-    }
-    updateShaSlice(&ctx, f32, s.ple_conv_f32);
-    updateShaSlice(&ctx, i32, s.tok_hist);
-    updateShaSlice(&ctx, f32, s.last_h_nextn_f32);
-    updateShaSlice(&ctx, f32, s.last_hidden_f32);
-    var digest: [32]u8 = undefined;
-    mk.mk_sha256_final(&ctx, &digest);
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
 }

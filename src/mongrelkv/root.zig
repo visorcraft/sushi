@@ -29,30 +29,30 @@ pub const CpuLayerCache = struct {
     offset: u32 = 0,
     n_kv_heads: u32 = 0,
     head_dim: u32 = 0,
-    k_bhtd: std.ArrayList(f32) = .empty,
-    v_bhtd: std.ArrayList(f32) = .empty,
+    k_bhtd_bf16: std.ArrayList(u16) = .empty,
+    v_bhtd_bf16: std.ArrayList(u16) = .empty,
 
     pub fn deinit(self: *CpuLayerCache, allocator: std.mem.Allocator) void {
-        self.k_bhtd.deinit(allocator);
-        self.v_bhtd.deinit(allocator);
+        self.k_bhtd_bf16.deinit(allocator);
+        self.v_bhtd_bf16.deinit(allocator);
     }
 
-    pub fn appendBhtd(
+    pub fn appendBhtdBf16(
         self: *CpuLayerCache,
         allocator: std.mem.Allocator,
         n_kv_heads: u32,
         n_tokens: u32,
         head_dim: u32,
-        k_new: []const f32,
-        v_new: []const f32,
+        k_new: []const u16,
+        v_new: []const u16,
     ) !void {
         const elems = @as(usize, n_kv_heads) * @as(usize, n_tokens) * @as(usize, head_dim);
         if (k_new.len != elems or v_new.len != elems) return error.GeometryMismatch;
         if (!self.initialized) {
             self.n_kv_heads = n_kv_heads;
             self.head_dim = head_dim;
-            try self.k_bhtd.appendSlice(allocator, k_new);
-            try self.v_bhtd.appendSlice(allocator, v_new);
+            try self.k_bhtd_bf16.appendSlice(allocator, k_new);
+            try self.v_bhtd_bf16.appendSlice(allocator, v_new);
             self.offset = n_tokens;
             self.initialized = true;
             return;
@@ -62,22 +62,22 @@ pub const CpuLayerCache = struct {
         const new_t: usize = old_t + n_tokens;
         const h_count: usize = n_kv_heads;
         const hd: usize = head_dim;
-        var k_merged = try std.ArrayList(f32).initCapacity(allocator, h_count * new_t * hd);
+        var k_merged = try std.ArrayList(u16).initCapacity(allocator, h_count * new_t * hd);
         errdefer k_merged.deinit(allocator);
-        var v_merged = try std.ArrayList(f32).initCapacity(allocator, h_count * new_t * hd);
+        var v_merged = try std.ArrayList(u16).initCapacity(allocator, h_count * new_t * hd);
         errdefer v_merged.deinit(allocator);
         for (0..h_count) |h| {
             const old_off = h * old_t * hd;
             const add_off = h * @as(usize, n_tokens) * hd;
-            k_merged.appendSliceAssumeCapacity(self.k_bhtd.items[old_off .. old_off + old_t * hd]);
+            k_merged.appendSliceAssumeCapacity(self.k_bhtd_bf16.items[old_off .. old_off + old_t * hd]);
             k_merged.appendSliceAssumeCapacity(k_new[add_off .. add_off + @as(usize, n_tokens) * hd]);
-            v_merged.appendSliceAssumeCapacity(self.v_bhtd.items[old_off .. old_off + old_t * hd]);
+            v_merged.appendSliceAssumeCapacity(self.v_bhtd_bf16.items[old_off .. old_off + old_t * hd]);
             v_merged.appendSliceAssumeCapacity(v_new[add_off .. add_off + @as(usize, n_tokens) * hd]);
         }
-        self.k_bhtd.deinit(allocator);
-        self.v_bhtd.deinit(allocator);
-        self.k_bhtd = k_merged;
-        self.v_bhtd = v_merged;
+        self.k_bhtd_bf16.deinit(allocator);
+        self.v_bhtd_bf16.deinit(allocator);
+        self.k_bhtd_bf16 = k_merged;
+        self.v_bhtd_bf16 = v_merged;
         self.offset = @intCast(new_t);
     }
 };
@@ -153,13 +153,13 @@ pub const CpuReferenceCache = struct {
 
         // Phase 2: Commit into populated layers only.
         for (staged.kv_layers) |l| {
-            self.layers[l.layer_id].appendBhtd(
+            self.layers[l.layer_id].appendBhtdBf16(
                 self.allocator,
                 l.n_kv_heads,
                 l.n_tokens,
                 l.head_dim,
-                l.k_bhtd,
-                l.v_bhtd,
+                l.k_bhtd_bf16,
+                l.v_bhtd_bf16,
             ) catch return error.OutOfMemory;
         }
         for (staged.recurrent_layers) |r| {

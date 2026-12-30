@@ -3,6 +3,7 @@
 //! Consumes the canonical C11 `mongrelkv.h` library directly (zero duplicated wire codec).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mk = @import("mongrelkv_c");
 
 pub const MAX_PAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -103,36 +104,31 @@ pub const VerifiedPage = struct {
 };
 
 pub fn computeCrc32(data: []const u8) u32 {
-    return mk.mk_crc32(if (data.len == 0) null else data.ptr, data.len);
+    return std.hash.Crc32.hash(data);
 }
 
 pub fn computeSha256Hex(data: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
-    mk.mk_sha256(if (data.len == 0) null else data.ptr, data.len, &digest);
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 pub fn computeCombinedChecksumHex(raw: []const u8, page: ?[]const u8) SecurityError![64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(raw);
+    if (page) |p| {
+        if (p.len > 0) {
+            hasher.update(&.{0x01});
+            hasher.update(p);
+        } else {
+            hasher.update(&.{0x00});
+        }
+    } else {
+        hasher.update(&.{0x00});
+    }
     var digest: [32]u8 = undefined;
-    const p_ptr: ?[*]const u8 = if (page) |p| (if (p.len == 0) null else p.ptr) else null;
-    const p_len: usize = if (page) |p| p.len else 0;
-    const st = mk.mk_combined_page_checksum(
-        if (raw.len == 0) null else raw.ptr,
-        raw.len,
-        p_ptr,
-        p_len,
-        &digest,
-    );
-    if (st != mk.MK_OK) return error.CombinedChecksumMismatch;
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 pub fn ctEqHex32(a: []const u8, b: []const u8) SecurityError!bool {
@@ -183,7 +179,230 @@ pub const ConfinedRead = struct {
     root_dir: []const u8,
 };
 
-/// Confined POSIX regular-file reader backed directly by `mk_read_file_confined` in `mongrelkv.h`.
+const ConfinedParent = struct {
+    dir_fd: std.posix.fd_t,
+    leaf_buf: [256]u8,
+    leaf_len: usize,
+
+    fn leafZ(self: *const ConfinedParent) [*:0]const u8 {
+        return @ptrCast(self.leaf_buf[0..self.leaf_len :0].ptr);
+    }
+
+    fn leafSlice(self: *const ConfinedParent) []const u8 {
+        return self.leaf_buf[0..self.leaf_len];
+    }
+
+    fn close(self: *ConfinedParent) void {
+        _ = std.c.close(self.dir_fd);
+        self.dir_fd = -1;
+    }
+};
+
+fn errnoVal() c_int {
+    return std.c._errno().*;
+}
+
+fn statFd(fd: std.posix.fd_t) SecurityError!struct { mode: u32, size: u64 } {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .SIZE = true }, &stx) != 0) {
+            return error.FileReadFailed;
+        }
+        return .{ .mode = @intCast(stx.mode), .size = stx.size };
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
+        if (st.size < 0) return error.FileReadFailed;
+        return .{ .mode = @intCast(st.mode), .size = @intCast(st.size) };
+    }
+}
+
+/// Resolve `req_path` strictly under `allowed_dir` using descriptor-pinned `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// so symlinks, `..`, `~`, `\`, and path escapes fail closed without TOCTOU races.
+fn openConfinedParentDirFd(
+    allocator: std.mem.Allocator,
+    allowed_dir: []const u8,
+    req_path: []const u8,
+) SecurityError!ConfinedParent {
+    if (comptime builtin.os.tag == .windows) return error.FileReadFailed;
+    if (allowed_dir.len == 0 or req_path.len == 0) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, allowed_dir, 0) != null or std.mem.indexOfScalar(u8, req_path, 0) != null) {
+        return error.InvalidPath;
+    }
+    if (req_path[0] == '~' or std.mem.indexOfScalar(u8, req_path, '\\') != null or req_path[req_path.len - 1] == '/') {
+        return error.PathEscapesAllowlist;
+    }
+
+    const root_z = allocator.dupeSentinel(u8, allowed_dir, 0) catch return error.OutOfMemory;
+    defer allocator.free(root_z);
+
+    var dir_fd = std.c.open(root_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (dir_fd < 0) {
+        const e = errnoVal();
+        if (e == @backingInt(std.c.E.NOTDIR) or e == @backingInt(std.c.E.ACCES) or e == @backingInt(std.c.E.LOOP)) {
+            return error.PathEscapesAllowlist;
+        }
+        return error.FileReadFailed;
+    }
+    errdefer if (dir_fd >= 0) {
+        _ = std.c.close(dir_fd);
+    };
+
+    const root_st = try statFd(dir_fd);
+    if ((root_st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) {
+        return error.PathEscapesAllowlist;
+    }
+
+    var rel: ?[]const u8 = null;
+    if (req_path[0] == '/') {
+        var raw_root_len = allowed_dir.len;
+        while (raw_root_len > 1 and allowed_dir[raw_root_len - 1] == '/') : (raw_root_len -= 1) {}
+        if (raw_root_len == 1 and allowed_dir[0] == '/') {
+            rel = req_path[1..];
+        } else if (allowed_dir[0] == '/' and
+            req_path.len > raw_root_len + 1 and
+            std.mem.eql(u8, req_path[0..raw_root_len], allowed_dir[0..raw_root_len]) and
+            req_path[raw_root_len] == '/')
+        {
+            rel = req_path[raw_root_len + 1 ..];
+        } else {
+            var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.c.realpath(root_z.ptr, &resolved_buf)) |rp| {
+                const canon_full = std.mem.span(rp);
+                var canon_len = canon_full.len;
+                while (canon_len > 1 and canon_full[canon_len - 1] == '/') : (canon_len -= 1) {}
+                if (canon_len == 1 and canon_full[0] == '/') {
+                    rel = req_path[1..];
+                } else if (req_path.len > canon_len + 1 and
+                    std.mem.eql(u8, req_path[0..canon_len], canon_full[0..canon_len]) and
+                    req_path[canon_len] == '/')
+                {
+                    rel = req_path[canon_len + 1 ..];
+                }
+            }
+        }
+        if (rel == null or rel.?.len == 0) return error.PathEscapesAllowlist;
+    } else {
+        rel = req_path;
+    }
+
+    var p = rel.?;
+    while (p.len > 0) {
+        const slash_opt = std.mem.indexOfScalar(u8, p, '/');
+        const comp = if (slash_opt) |idx| p[0..idx] else p;
+        const is_last = slash_opt == null;
+
+        if (comp.len == 0 or comp.len >= 256) return error.PathEscapesAllowlist;
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.PathEscapesAllowlist;
+
+        var comp_buf: [256]u8 = undefined;
+        @memcpy(comp_buf[0..comp.len], comp);
+        comp_buf[comp.len] = 0;
+
+        if (!is_last) {
+            const comp_z: [*:0]const u8 = @ptrCast(comp_buf[0..comp.len :0].ptr);
+            const next_fd = std.c.openat(
+                dir_fd,
+                comp_z,
+                .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+                @as(std.c.mode_t, 0),
+            );
+            if (next_fd < 0) {
+                const e = errnoVal();
+                if (e == @backingInt(std.c.E.LOOP) or e == @backingInt(std.c.E.NOTDIR) or e == @backingInt(std.c.E.ACCES)) {
+                    return error.PathEscapesAllowlist;
+                }
+                return error.FileReadFailed;
+            }
+            _ = std.c.close(dir_fd);
+            dir_fd = next_fd;
+            p = p[slash_opt.? + 1 ..];
+            if (p.len == 0) return error.PathEscapesAllowlist;
+        } else {
+            const out_fd = dir_fd;
+            dir_fd = -1;
+            return .{
+                .dir_fd = out_fd,
+                .leaf_buf = comp_buf,
+                .leaf_len = comp.len,
+            };
+        }
+    }
+    return error.PathEscapesAllowlist;
+}
+
+/// Read a single leaf directly into a Zig-owned slice from pinned `dir_fd` using
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG` verification, and strict `max_bytes` cap.
+/// Zero intermediate C malloc + `@memcpy` copy on the page payload.
+fn readConfinedLeafFd(
+    allocator: std.mem.Allocator,
+    dir_fd: std.posix.fd_t,
+    leaf_z: [*:0]const u8,
+    max_bytes: usize,
+    optional: bool,
+) SecurityError!?[]u8 {
+    if (max_bytes == 0 or max_bytes > MAX_PAGE_BYTES) return error.SizeLimitExceeded;
+
+    const leaf_fd = std.c.openat(
+        dir_fd,
+        leaf_z,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0),
+    );
+    if (leaf_fd < 0) {
+        const e = errnoVal();
+        if (optional and e == @backingInt(std.c.E.NOENT)) return null;
+        if (e == @backingInt(std.c.E.LOOP) or e == @backingInt(std.c.E.ACCES) or e == @backingInt(std.c.E.ISDIR)) {
+            return error.PathEscapesAllowlist;
+        }
+        return error.FileReadFailed;
+    }
+    defer _ = std.c.close(leaf_fd);
+
+    const st = try statFd(leaf_fd);
+    if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFREG) {
+        return error.PathEscapesAllowlist;
+    }
+    if (st.size > max_bytes) return error.SizeLimitExceeded;
+
+    const init_cap: usize = @intCast(st.size);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    if (init_cap > 0) {
+        list.ensureTotalCapacityPrecise(allocator, init_cap) catch return error.OutOfMemory;
+        list.items.len = init_cap;
+        var total: usize = 0;
+        while (total < init_cap) {
+            const n = std.c.read(leaf_fd, list.items[total..].ptr, init_cap - total);
+            if (n < 0) {
+                if (errnoVal() == @backingInt(std.c.E.INTR)) continue;
+                return error.FileReadFailed;
+            }
+            if (n == 0) {
+                list.items.len = total;
+                return list.toOwnedSlice(allocator) catch return error.OutOfMemory;
+            }
+            total += @intCast(n);
+        }
+    }
+
+    // Verify EOF (or capture concurrent growth up to `max_bytes`, rejecting overflow fail-closed).
+    var tail: [16384]u8 = undefined;
+    while (true) {
+        const n = std.c.read(leaf_fd, &tail, tail.len);
+        if (n < 0) {
+            if (errnoVal() == @backingInt(std.c.E.INTR)) continue;
+            return error.FileReadFailed;
+        }
+        if (n == 0) break;
+        const got: usize = @intCast(n);
+        if (got > max_bytes - list.items.len) return error.SizeLimitExceeded;
+        list.appendSlice(allocator, tail[0..got]) catch return error.OutOfMemory;
+    }
+    return list.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+/// Confined POSIX regular-file reader directly into a Zig-owned slice (zero extra copy).
 /// Enforces opt-in allowlist, component-wise symlink rejection, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
 /// `fstat` `S_ISREG` verification (rejecting FIFOs without hanging), and `max_bytes`.
 pub fn readFileConfined(
@@ -195,32 +414,35 @@ pub fn readFileConfined(
     if (allowed_dirs.len == 0) return error.DiskLoadingDisabled;
     try validatePathSyntax(req_path);
 
-    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
-    defer allocator.free(req_z);
-
     var last_err: SecurityError = error.PathEscapesAllowlist;
     for (allowed_dirs) |root| {
         if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
-        const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
-        defer allocator.free(root_z);
+        var parent = openConfinedParentDirFd(allocator, root, req_path) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PathEscapesAllowlist => last_err = error.PathEscapesAllowlist,
+                error.FileReadFailed => {
+                    if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                },
+                else => last_err = err,
+            }
+            continue;
+        };
+        defer parent.close();
 
-        var out_buf: [*c]u8 = null;
-        var out_len: usize = 0;
-        const st = mk.mk_read_file_confined(root_z.ptr, req_z.ptr, max_bytes, &out_buf, &out_len);
-        if (st == mk.MK_OK) {
-            defer mk.mk_free(out_buf);
-            const copy = allocator.alloc(u8, out_len) catch return error.OutOfMemory;
-            if (out_len > 0) @memcpy(copy, out_buf[0..out_len]);
-            return .{ .bytes = copy, .root_dir = root };
-        }
-        switch (st) {
-            mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
-            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
-            mk.MK_ERR_IO => {
-                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
-            },
-            else => last_err = error.FileReadFailed,
-        }
+        const bytes_opt = readConfinedLeafFd(allocator, parent.dir_fd, parent.leafZ(), max_bytes, false) catch |err| {
+            switch (err) {
+                error.SizeLimitExceeded => return error.SizeLimitExceeded,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PathEscapesAllowlist => last_err = error.PathEscapesAllowlist,
+                error.FileReadFailed => {
+                    if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                },
+                else => last_err = err,
+            }
+            continue;
+        };
+        return .{ .bytes = bytes_opt.?, .root_dir = root };
     }
     return last_err;
 }
@@ -232,23 +454,12 @@ fn tryReadConfinedSibling(
     max_bytes: usize,
 ) SecurityError!?[]u8 {
     try validatePathSyntax(sibling_rel);
-    const root_z = allocator.dupeSentinel(u8, root_dir, 0) catch return error.OutOfMemory;
-    defer allocator.free(root_z);
-    const sib_z = allocator.dupeSentinel(u8, sibling_rel, 0) catch return error.OutOfMemory;
-    defer allocator.free(sib_z);
-
-    var out_buf: [*c]u8 = null;
-    var out_len: usize = 0;
-    const st = mk.mk_read_file_confined(root_z.ptr, sib_z.ptr, max_bytes, &out_buf, &out_len);
-    if (st == mk.MK_OK) {
-        defer mk.mk_free(out_buf);
-        const copy = allocator.alloc(u8, out_len) catch return error.OutOfMemory;
-        if (out_len > 0) @memcpy(copy, out_buf[0..out_len]);
-        return copy;
-    }
-    if (st == mk.MK_ERR_IO) return null;
-    if (st == mk.MK_ERR_SIZE_LIMIT) return error.SizeLimitExceeded;
-    return error.PathEscapesAllowlist;
+    var parent = openConfinedParentDirFd(allocator, root_dir, sibling_rel) catch |err| {
+        if (err == error.FileReadFailed) return null;
+        return err;
+    };
+    defer parent.close();
+    return readConfinedLeafFd(allocator, parent.dir_fd, parent.leafZ(), max_bytes, true);
 }
 
 /// Strictly parse `base_fingerprint` JSON object (`spec/SECURITY.md` §2.2).
@@ -260,8 +471,8 @@ pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFin
         const k = kv.key_ptr.*;
         var ok = false;
         inline for (.{
-            "schema",          "base_model_name_or_path", "vo_basis_sha256",
-            "is_oscar_rv_folded", "rotation_kind",        "rotation_layers",
+            "schema",             "base_model_name_or_path", "vo_basis_sha256",
+            "is_oscar_rv_folded", "rotation_kind",           "rotation_layers",
             "rotation_sha256",
         }) |allowed| {
             if (std.mem.eql(u8, k, allowed)) {
@@ -636,10 +847,10 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory using canonical single-dirfd
-/// `mk_read_confined_bundle` (`spec/SECURITY.md` §4 TOCTOU-free sidecar discovery:
-/// reads page, sibling `.raw`, and `<stem>.manifest.json` or `<leaf>.manifest.json`
-/// from the SAME pinned parent `dir_fd`).
+/// Load a MongrelKV page from an allowlisted directory using a single pinned parent `dir_fd`
+/// (`spec/SECURITY.md` §4 TOCTOU-free sidecar discovery: reads page, sibling `.raw`, and
+/// `<stem>.manifest.json` or `<leaf>.manifest.json` directly into Zig-owned slices from the
+/// SAME pinned parent `dir_fd`, eliminating the redundant full-page `@memcpy`).
 pub fn loadConfinedPage(
     allocator: std.mem.Allocator,
     req_path: []const u8,
@@ -649,43 +860,74 @@ pub fn loadConfinedPage(
     try validatePathSyntax(req_path);
     const max_page = @min(policy.max_page_bytes, MAX_PAGE_BYTES);
     if (max_page == 0) return error.SizeLimitExceeded;
-
-    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
-    defer allocator.free(req_z);
+    const max_manifest = @min(policy.max_manifest_bytes, MAX_MANIFEST_BYTES);
 
     var last_err: SecurityError = error.PathEscapesAllowlist;
     for (policy.allowed_dirs) |root| {
         if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
-        const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
-        defer allocator.free(root_z);
 
-        var bundle: mk.mk_confined_bundle_t = std.mem.zeroes(mk.mk_confined_bundle_t);
-        const st = mk.mk_read_confined_bundle(root_z.ptr, req_z.ptr, max_page, &bundle);
-        if (st == mk.MK_OK) {
-            defer mk.mk_confined_bundle_free(&bundle);
-            const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
-            errdefer allocator.free(page_copy);
-            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
+        var parent = openConfinedParentDirFd(allocator, root, req_path) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PathEscapesAllowlist => last_err = error.PathEscapesAllowlist,
+                error.FileReadFailed => {
+                    if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                },
+                else => last_err = err,
+            }
+            continue;
+        };
+        defer parent.close();
 
-            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0)
-                bundle.manifest_json[0..bundle.manifest_len]
-            else
-                null;
-            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
-                bundle.raw_bytes[0..bundle.raw_len]
-            else
-                null;
-            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
+        const page_bytes_opt = readConfinedLeafFd(allocator, parent.dir_fd, parent.leafZ(), max_page, false) catch |err| {
+            switch (err) {
+                error.SizeLimitExceeded => return error.SizeLimitExceeded,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PathEscapesAllowlist => last_err = error.PathEscapesAllowlist,
+                error.FileReadFailed => {
+                    if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                },
+                else => last_err = err,
+            }
+            continue;
+        };
+        const page_bytes = page_bytes_opt.?;
+        errdefer allocator.free(page_bytes);
+
+        const leaf = parent.leafSlice();
+        const dot_opt = std.mem.lastIndexOfScalar(u8, leaf, '.');
+        const stem = if (dot_opt) |d| (if (d > 0) leaf[0..d] else leaf) else leaf;
+
+        var sidecar_buf: [300]u8 = undefined;
+        var raw_bytes: ?[]u8 = null;
+        defer if (raw_bytes) |r| allocator.free(r);
+        if (stem.len + 4 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem.len], stem);
+            @memcpy(sidecar_buf[stem.len .. stem.len + 4], ".raw");
+            sidecar_buf[stem.len + 4] = 0;
+            const raw_z: [*:0]const u8 = @ptrCast(sidecar_buf[0 .. stem.len + 4 :0].ptr);
+            raw_bytes = try readConfinedLeafFd(allocator, parent.dir_fd, raw_z, max_page, true);
         }
-        mk.mk_confined_bundle_free(&bundle);
-        switch (st) {
-            mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
-            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
-            mk.MK_ERR_IO => {
-                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
-            },
-            else => last_err = error.FileReadFailed,
+
+        const mf_read_cap = if (max_manifest == 0) MAX_MANIFEST_BYTES else max_manifest;
+        var manifest_bytes: ?[]u8 = null;
+        defer if (manifest_bytes) |m| allocator.free(m);
+        if (stem.len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem.len], stem);
+            @memcpy(sidecar_buf[stem.len .. stem.len + 14], ".manifest.json");
+            sidecar_buf[stem.len + 14] = 0;
+            const mf_z: [*:0]const u8 = @ptrCast(sidecar_buf[0 .. stem.len + 14 :0].ptr);
+            manifest_bytes = try readConfinedLeafFd(allocator, parent.dir_fd, mf_z, mf_read_cap, true);
         }
+        if (manifest_bytes == null and leaf.len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..leaf.len], leaf);
+            @memcpy(sidecar_buf[leaf.len .. leaf.len + 14], ".manifest.json");
+            sidecar_buf[leaf.len + 14] = 0;
+            const mf_z: [*:0]const u8 = @ptrCast(sidecar_buf[0 .. leaf.len + 14 :0].ptr);
+            manifest_bytes = try readConfinedLeafFd(allocator, parent.dir_fd, mf_z, mf_read_cap, true);
+        }
+
+        return verifyPageAndManifest(allocator, page_bytes, manifest_bytes, raw_bytes, policy);
     }
     return last_err;
 }
@@ -735,49 +977,46 @@ pub fn computePrefixCacheIsolationSalt(
     for (page_sha256s) |p| {
         if (std.mem.indexOfScalar(u8, p, 0) != null) return error.InvalidPath;
     }
-    var ctx: mk.mk_sha256_ctx_t = undefined;
-    mk.mk_sha256_init(&ctx);
-    const domain = "mongrelkv:salt_v1:";
-    mk.mk_sha256_update(&ctx, domain.ptr, domain.len);
-    if (tenant_id.len > 0) mk.mk_sha256_update(&ctx, tenant_id.ptr, tenant_id.len);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("mongrelkv:salt_v1:");
+    if (tenant_id.len > 0) hasher.update(tenant_id);
     const nul = [_]u8{0};
-    mk.mk_sha256_update(&ctx, &nul, 1);
+    hasher.update(&nul);
     var le_off: [4]u8 = undefined;
     std.mem.writeInt(u32, &le_off, pos_offset, .little);
-    mk.mk_sha256_update(&ctx, &le_off, 4);
-    mk.mk_sha256_update(&ctx, &nul, 1);
+    hasher.update(&le_off);
+    hasher.update(&nul);
     if (system_prompt_sha256) |s| {
         const t = std.mem.trim(u8, s, " \t\r\n");
-        updateLowerAscii(&ctx, t);
+        updateLowerAscii(&hasher, t);
     }
-    mk.mk_sha256_update(&ctx, &nul, 1);
+    hasher.update(&nul);
     if (base_fingerprint) |b| {
         const t = std.mem.trim(u8, b, " \t\r\n");
-        updateLowerAscii(&ctx, t);
+        updateLowerAscii(&hasher, t);
     }
     for (page_sha256s) |p| {
-        mk.mk_sha256_update(&ctx, &nul, 1);
+        hasher.update(&nul);
         const t = std.mem.trim(u8, p, " \t\r\n");
-        updateLowerAscii(&ctx, t);
+        updateLowerAscii(&hasher, t);
     }
     var digest: [32]u8 = undefined;
-    mk.mk_sha256_final(&ctx, &digest);
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
+    hasher.final(&digest);
+    const hex_buf = std.fmt.bytesToHex(digest, .lower);
 
     var out: [MONGRELKV_SALT_PREFIX.len + 64]u8 = undefined;
     @memcpy(out[0..MONGRELKV_SALT_PREFIX.len], MONGRELKV_SALT_PREFIX);
-    @memcpy(out[MONGRELKV_SALT_PREFIX.len..], hex_buf[0..64]);
+    @memcpy(out[MONGRELKV_SALT_PREFIX.len..], &hex_buf);
     return out;
 }
 
-fn updateLowerAscii(ctx: *mk.mk_sha256_ctx_t, s: []const u8) void {
+fn updateLowerAscii(hasher: *std.crypto.hash.sha2.Sha256, s: []const u8) void {
     var buf: [128]u8 = undefined;
     var off: usize = 0;
     while (off < s.len) {
         const take = @min(buf.len, s.len - off);
         for (0..take) |i| buf[i] = std.ascii.toLower(s[off + i]);
-        mk.mk_sha256_update(ctx, &buf, take);
+        hasher.update(buf[0..take]);
         off += take;
     }
 }
