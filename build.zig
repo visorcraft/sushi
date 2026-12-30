@@ -3024,13 +3024,13 @@ fn makeTestModule(
 }
 
 fn resolveMongrelKvCDir(b: *std.Build) std.Build.LazyPath {
-    if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h (default: $MONGRELKV_C_DIR or ../mongrelkv/c)")) |opt| {
+    if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h (default: $MONGRELKV_C_DIR or build.zig.zon mongrelkv)")) |opt| {
         return .{ .cwd_relative = opt };
     }
     if (b.graph.environ_map.get("MONGRELKV_C_DIR")) |val| {
         if (val.len > 0) return .{ .cwd_relative = b.dupe(val) };
     }
-    return b.path("../mongrelkv/c");
+    return b.dependency("mongrelkv", .{}).path("c");
 }
 
 fn addMongrelKvHeaderModule(
