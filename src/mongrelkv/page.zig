@@ -792,6 +792,167 @@ fn runParallelLayerJobs(
     }
 }
 
+fn parseMkkvCompat(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    strict_bolt_geometry: bool,
+    out_page: *mk.mk_mkkv_page_t,
+    out_zig_layers: *?[]mk.mk_mkkv_layer_view_t,
+) HydrateError!void {
+    out_zig_layers.* = null;
+    if (bytes.len >= mk.MK_MKKV_HEADER_BYTES and std.mem.eql(u8, bytes[0..4], "MKKV") and bytes[6] == 8) {
+        if (bytes.len > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+        if (strict_bolt_geometry) return error.GeometryMismatch;
+        const version = std.mem.readInt(u16, bytes[4..6], .little);
+        const quant_byte = bytes[7];
+        const group_size = std.mem.readInt(u16, bytes[8..10], .little);
+        const n_kv_heads = std.mem.readInt(u16, bytes[10..12], .little);
+        const n_tokens = std.mem.readInt(u32, bytes[12..16], .little);
+        const n_layers = std.mem.readInt(u16, bytes[16..18], .little);
+        const flags = std.mem.readInt(u16, bytes[18..20], .little);
+        if (flags != 0) return error.DecodeFailed;
+        if (n_tokens == 0 or n_kv_heads == 0 or n_layers < 1 or n_layers > 64) return error.GeometryMismatch;
+        var page_quant: mk.mk_mkkv_quant_t = mk.MK_MKKV_QUANT_BF16;
+        var is_mixed_v2: u8 = 0;
+        if (version == mk.MK_MKKV_VERSION_V1) {
+            page_quant = switch (quant_byte) {
+                0 => mk.MK_MKKV_QUANT_BF16,
+                1 => mk.MK_MKKV_QUANT_INT8_G32,
+                2 => mk.MK_MKKV_QUANT_INT4_G32,
+                else => return error.DecodeFailed,
+            };
+            const exp_gs: u16 = if (page_quant == mk.MK_MKKV_QUANT_BF16) 0 else 32;
+            if (group_size != exp_gs) return error.GeometryMismatch;
+        } else if (version == mk.MK_MKKV_VERSION_V2) {
+            if (quant_byte != mk.MK_MKKV_QUANT_MIXED_V2 or group_size != 0) return error.DecodeFailed;
+            is_mixed_v2 = 1;
+        } else {
+            return error.DecodeFailed;
+        }
+        const layers = allocator.alloc(mk.mk_mkkv_layer_view_t, n_layers) catch return error.OutOfMemory;
+        errdefer allocator.free(layers);
+        var pos: usize = mk.MK_MKKV_HEADER_BYTES;
+        var expanded_fp32_bytes: u64 = 0;
+        var prev_lid: u16 = 0;
+        const desc_bytes: usize = if (is_mixed_v2 != 0) mk.MK_MKKV_V2_LAYER_DESC_BYTES else mk.MK_MKKV_V1_LAYER_DESC_BYTES;
+        for (0..n_layers) |i| {
+            const desc_end = std.math.add(usize, pos, desc_bytes) catch return error.DecodeFailed;
+            if (desc_end > bytes.len) return error.DecodeFailed;
+            const d = bytes[pos..desc_end];
+            pos = desc_end;
+            const lid = std.mem.readInt(u16, d[0..2], .little);
+            const hd = std.mem.readInt(u16, d[2..4], .little);
+            if (hd == 0) return error.GeometryMismatch;
+            if (i > 0 and lid <= prev_lid) return error.GeometryMismatch;
+            prev_lid = lid;
+            var lq: mk.mk_mkkv_quant_t = page_quant;
+            var k_len: usize = 0;
+            var v_len: usize = 0;
+            var ks_len: usize = 0;
+            var vs_len: usize = 0;
+            if (is_mixed_v2 == 0) {
+                if (d[4] != 1 or d[5] != 0) return error.DecodeFailed;
+                k_len = std.mem.readInt(u32, d[6..10], .little);
+                v_len = std.mem.readInt(u32, d[10..14], .little);
+                ks_len = std.mem.readInt(u32, d[14..18], .little);
+                vs_len = std.mem.readInt(u32, d[18..22], .little);
+            } else {
+                lq = switch (d[4]) {
+                    1 => mk.MK_MKKV_QUANT_BF16,
+                    2 => mk.MK_MKKV_QUANT_INT8_G32,
+                    3 => mk.MK_MKKV_QUANT_INT4_G32,
+                    else => return error.DecodeFailed,
+                };
+                const exp_gs: u8 = if (lq == mk.MK_MKKV_QUANT_BF16) 0 else 32;
+                if (d[5] != exp_gs or d[6] != 0 or d[7] != 0) return error.DecodeFailed;
+                k_len = std.mem.readInt(u32, d[8..12], .little);
+                v_len = std.mem.readInt(u32, d[12..16], .little);
+                ks_len = std.mem.readInt(u32, d[16..20], .little);
+                vs_len = std.mem.readInt(u32, d[20..24], .little);
+            }
+            const tmp_el = std.math.mul(u64, n_tokens, n_kv_heads) catch return error.DecodeFailed;
+            const n_el64 = std.math.mul(u64, tmp_el, hd) catch return error.DecodeFailed;
+            if (n_el64 > std.math.maxInt(usize)) return error.DecodeFailed;
+            var exp_dlen: usize = 0;
+            var exp_slen: usize = 0;
+            if (lq == mk.MK_MKKV_QUANT_BF16) {
+                const d64 = std.math.mul(u64, n_el64, 2) catch return error.DecodeFailed;
+                if (d64 > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+                exp_dlen = @intCast(d64);
+                exp_slen = 0;
+            } else {
+                if ((hd % 32) != 0) return error.GeometryMismatch;
+                const s64 = std.math.mul(u64, n_el64 / 32, 2) catch return error.DecodeFailed;
+                if (lq == mk.MK_MKKV_QUANT_INT8_G32) {
+                    if (n_el64 > security.MAX_PAGE_BYTES or s64 > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+                    exp_dlen = @intCast(n_el64);
+                } else {
+                    if ((n_el64 % 2) != 0) return error.GeometryMismatch;
+                    const d64 = n_el64 / 2;
+                    if (d64 > security.MAX_PAGE_BYTES or s64 > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+                    exp_dlen = @intCast(d64);
+                }
+                exp_slen = @intCast(s64);
+            }
+            if (k_len != exp_dlen or v_len != exp_dlen or ks_len != exp_slen or vs_len != exp_slen) return error.GeometryMismatch;
+            const layer_fp32 = std.math.mul(u64, n_el64, 8) catch return error.DecodeFailed;
+            expanded_fp32_bytes = std.math.add(u64, expanded_fp32_bytes, layer_fp32) catch return error.DecodeFailed;
+            if (expanded_fp32_bytes > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+            const k_end = std.math.add(usize, pos, exp_dlen) catch return error.DecodeFailed;
+            if (k_end > bytes.len) return error.DecodeFailed;
+            const k_ptr = bytes[pos..k_end].ptr;
+            pos = k_end;
+            const v_end = std.math.add(usize, pos, exp_dlen) catch return error.DecodeFailed;
+            if (v_end > bytes.len) return error.DecodeFailed;
+            const v_ptr = bytes[pos..v_end].ptr;
+            pos = v_end;
+            const ks_end = std.math.add(usize, pos, exp_slen) catch return error.DecodeFailed;
+            if (ks_end > bytes.len) return error.DecodeFailed;
+            const ks_ptr = if (exp_slen > 0) bytes[pos..ks_end].ptr else null;
+            pos = ks_end;
+            const vs_end = std.math.add(usize, pos, exp_slen) catch return error.DecodeFailed;
+            if (vs_end > bytes.len) return error.DecodeFailed;
+            const vs_ptr = if (exp_slen > 0) bytes[pos..vs_end].ptr else null;
+            pos = vs_end;
+            layers[i] = .{
+                .layer_id = lid,
+                .head_dim = hd,
+                .is_global = 1,
+                .quant = lq,
+                .k_data = k_ptr,
+                .k_data_len = exp_dlen,
+                .v_data = v_ptr,
+                .v_data_len = exp_dlen,
+                .k_scales_f16 = ks_ptr,
+                .k_scales_len = exp_slen,
+                .v_scales_f16 = vs_ptr,
+                .v_scales_len = exp_slen,
+            };
+        }
+        if (pos != bytes.len) return error.DecodeFailed;
+        out_page.* = .{
+            .version = version,
+            .scope = @intCast(8),
+            .page_quant = page_quant,
+            .group_size = group_size,
+            .n_kv_heads = n_kv_heads,
+            .n_tokens = n_tokens,
+            .n_layers = n_layers,
+            .is_mixed_v2 = is_mixed_v2,
+            .layers = layers.ptr,
+        };
+        out_zig_layers.* = layers;
+        return;
+    }
+    const st = mk.mk_mkkv_parse(
+        bytes.ptr,
+        bytes.len,
+        if (strict_bolt_geometry) 1 else 0,
+        out_page,
+    );
+    if (st != mk.MK_OK) return mapCStatus(st);
+}
+
 fn stageMkkv(
     allocator: std.mem.Allocator,
     verified: *const security.VerifiedPage,
@@ -800,18 +961,19 @@ fn stageMkkv(
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
     var page: mk.mk_mkkv_page_t = undefined;
-    const st = mk.mk_mkkv_parse(
-        verified.bytes.ptr,
-        verified.bytes.len,
-        if (opts.strict_bolt_geometry) 1 else 0,
-        &page,
-    );
-    if (st != mk.MK_OK) return mapCStatus(st);
-    defer mk.mk_mkkv_page_free(&page);
+    var zig_layers: ?[]mk.mk_mkkv_layer_view_t = null;
+    try parseMkkvCompat(allocator, verified.bytes, opts.strict_bolt_geometry, &page, &zig_layers);
+    defer {
+        if (zig_layers) |zl| {
+            allocator.free(zl);
+        } else {
+            mk.mk_mkkv_page_free(&page);
+        }
+    }
 
     if (geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
-    if (geo.num_hidden_layers == 0 or geo.n_kv_heads == 0) return error.GeometryMismatch;
-    if (page.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
+    if (geo.num_hidden_layers == 0 or page.n_kv_heads == 0) return error.GeometryMismatch;
+    if (geo.layers.len == 0 and (geo.n_kv_heads == 0 or page.n_kv_heads != geo.n_kv_heads)) return error.GeometryMismatch;
     const end_pos = std.math.add(u64, opts.pos_offset, page.n_tokens) catch return error.ContextOverflow;
     if (geo.max_context > 0 and end_pos >= geo.max_context) return error.ContextOverflow;
 
@@ -847,6 +1009,8 @@ fn stageMkkv(
         }
         if ((lv.is_global != 0) != (lspec.kind == .full)) return error.GeometryMismatch;
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
+        const exp_kv_heads = if (lspec.n_kv_heads > 0) lspec.n_kv_heads else geo.n_kv_heads;
+        if (exp_kv_heads == 0 or page.n_kv_heads != exp_kv_heads) return error.GeometryMismatch;
     }
     // Every global layer in `geo` MUST be hydrated, and SWA layers MUST be either all covered or all omitted (empty-SWA).
     if (seen_global != expected_global) return error.GeometryMismatch;
