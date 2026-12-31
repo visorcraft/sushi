@@ -27,6 +27,7 @@ const prefill_job = @import("../prefill_job.zig");
 const prefix_cache_admin = @import("../prefix_cache_ops.zig");
 const queue_ops = @import("queue_ops.zig");
 const sched_policy = @import("../sched_policy.zig");
+const admission = @import("../slot_admission.zig");
 const runtime_state = @import("../runtime_state.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
 const prefill_rows = @import("../prefill_rows.zig");
@@ -458,7 +459,29 @@ fn staticTpLossDue() bool {
 
 const post_reconnect_reset_timeout_ns: u64 = 5 * std.time.ns_per_s;
 
+const DefaultReconnectResetHooks = struct {
+    fn parkedStateBytes(lm: *LoadedModel) u64 {
+        return sched.parkedStateBytes(lm);
+    }
+    fn releaseParked(lm: *LoadedModel, ask: sched.ParkedAsk) void {
+        sched.releaseParked(lm, ask);
+    }
+    fn syncParkedModel(lm: *LoadedModel) void {
+        scheduler_mod.syncParkedModel(lm);
+    }
+    fn publishResidency(sch: *Scheduler) void {
+        scheduler_mod.publishHotCacheResidency(sch);
+    }
+    fn resetCache(h: arch_handle.Handle) !void {
+        return arch_handle.resetCache(h);
+    }
+};
+
 fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
+    return resetLeaderModelsAfterTpReconnectWith(sch, DefaultReconnectResetHooks);
+}
+
+pub fn resetLeaderModelsAfterTpReconnectWith(sch: *Scheduler, comptime Hooks: type) !void {
     var ready_models: [16]*LoadedModel = undefined;
     var n_models: usize = 0;
     sch.registry.mutex.lockUncancelable(sch.io);
@@ -475,18 +498,33 @@ fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
     const prev_timeout_ns = tp.setCollectiveTimeoutNs(post_reconnect_reset_timeout_ns, true);
     defer _ = tp.setCollectiveTimeoutNs(prev_timeout_ns, false);
     var cleared_ram = false;
-    defer if (cleared_ram) scheduler_mod.publishHotCacheResidency(sch);
+    defer if (cleared_ram) Hooks.publishResidency(sch);
     for (ready_models[0..n_models]) |lm| {
         const turn = arch_handle.turnFor(lm.handle, lm.config);
         defer turn.end();
+        var released_parked = false;
+        if (lm.handle != null) {
+            const parked_before = Hooks.parkedStateBytes(lm);
+            {
+                const prev_sup = tp.leadSuppressed();
+                tp.setSuppressLead(true);
+                defer tp.setSuppressLead(prev_sup);
+                Hooks.releaseParked(lm, .{ .bytes = std.math.maxInt(u64), .flush_to_disk = false });
+            }
+            released_parked = parked_before > 0 or Hooks.parkedStateBytes(lm) != parked_before;
+        }
+        var had_ram_entries = false;
         if (lm.prefix_cache) |*hc| {
             if (hc.entries.items.len > 0) {
                 hc.clearRamEntries("tp_reconnect");
-                scheduler_mod.syncParkedModel(lm);
-                cleared_ram = true;
+                had_ram_entries = true;
             }
         }
-        if (lm.handle) |h| try arch_handle.resetCache(h);
+        if (released_parked or had_ram_entries) {
+            Hooks.syncParkedModel(lm);
+            cleared_ram = true;
+        }
+        if (lm.handle) |h| try Hooks.resetCache(h);
     }
 }
 
@@ -794,7 +832,7 @@ pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
         scan.observeWithPassed(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done, slot.prefillPassed());
     }
     const whole = !prefillInterleaveEnabled();
-    const at = scan.pick(whole) orelse blk: {
+    var at = scan.pick(whole) orelse blk: {
         const waiting = all[0..@min(all.len, sched_policy.MAX_BATCH_GROUP * 2)];
         var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.PrefillCand = undefined;
         for (waiting, 0..) |slot, i| {
@@ -802,6 +840,15 @@ pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
         }
         break :blk sched_policy.pickPrefill(cands[0..waiting.len]) orelse return null;
     };
+    // A completed prefix can serve all its admitted readers before its last forward changes the state.
+    if (scan.cancelled == null and scan.restoring == null and scan.unstarted != null and scan.finishing == at) {
+        for (all, 0..) |slot, i| {
+            if (slot.prefillDriver() == null and admission.sharedPrefill(all[at], slot) > 0) {
+                at = i;
+                break;
+            }
+        }
+    }
     for (all, 0..) |slot, i| slot.setPrefillPassed(if (i == at) 0 else slot.prefillPassed() +| 1);
     return all[at];
 }
@@ -1263,6 +1310,65 @@ pub fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
     sch.packed_group = null;
 }
 
+fn waitingForPrefix(raw: *anyopaque, slot_raw: *anyopaque, pos: usize) bool {
+    const sch: *Scheduler = @ptrCast(@alignCast(raw));
+    const lead: *Slot = @ptrCast(@alignCast(slot_raw));
+    if (pos < sched_policy.BURST_PREFILL_TOKENS) return false;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const hc = if (lead.model.prefix_cache) |*h| h else return false;
+    const job = lead.prefillDriver().?.activeJobConst().?;
+    for (sch.pending.items[0..@min(sch.pending.items.len, admission.CAND_MAX)]) |s| {
+        const shared = admission.sharedPrefill(lead, s);
+        if (shared == 0) continue;
+        if (job.shareTarget(shared) == pos) return true;
+        // Interior RAM points leave with the job, while the SSD grid outlives it.
+        if (canLendPrefix(hc, false) and job.pos == job.loop_end) return true;
+    }
+    return false;
+}
+
+fn canLendPrefix(hc: *const @import("../prefix_cache_client.zig").HotPrefixCache, retry: bool) bool {
+    if (!hc.ram_enabled and !hc.seats_ram_enabled) return false;
+    if (hc.disk) |*d| return !d.kvp_required and (retry or !hc.ssd_first or d.writer == null);
+    return true;
+}
+
+pub fn prefillSource(sch: *Scheduler, slot: *Slot) ?prefill_driver.PrefillSource {
+    const hc = if (slot.model.prefix_cache) |*h| h else return null;
+    const driver = slot.prefillDriver();
+    if (driver) |sp| if (!sp.isRestoring()) return null;
+    if (!canLendPrefix(hc, driver != null)) return null;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var best: ?prefill_driver.PrefillSource = null;
+    for (sch.prefilling.items) |lead| {
+        if (lead == slot) continue;
+        // Deferred media yields between lookup and `growToReservation`; never leave a KVCache
+        // `shared_view` pinning a live producer's buffers across that yield.
+        if (slot.deferred_media != null and lead.cache.step > 0) continue;
+        const sp = lead.prefillDriver() orelse continue;
+        const job = sp.activeJobConst() orelse continue;
+        const limit = admission.sharedPrefill(lead, slot);
+        if (limit == 0) continue;
+        for (job.ssm_checkpoints.items) |*point| {
+            if (point.pos > limit or (best != null and point.pos <= best.?.point.pos)) continue;
+            if (!job.canBorrowCheckpoint(point)) continue;
+            best = .{
+                .job = job,
+                .tokens = lead.full_prompt,
+                .point = point,
+                .limit = limit,
+                .has_tools = lead.has_tools,
+                .vision_key = lead.vision_key,
+                .media_start = lead.media_start,
+                .media_chain = lead.media_chain,
+            };
+        }
+    }
+    return best;
+}
+
 pub fn prefillUnitWithHosted(
     sch: *Scheduler,
     slot: *Slot,
@@ -1270,6 +1376,9 @@ pub fn prefillUnitWithHosted(
     hosted_ns_out: ?*u64,
 ) !PrefillStep {
     var host = sch.prefillHost();
+    host.readers = .{ .scheduler = sch, .slot = slot, .waiting = waitingForPrefix };
+    // A failed stepped read retries with SSD off. Reacquire the source, never keep a loan between ticks.
+    host.source = prefillSource(sch, slot);
     if (host.packed_group) |group| {
         // Only hand the open packed group to an eligible unstarted slot of the lead model; ineligible
         // (vision/M-RoPE/logprobs/long) or other-model slots must never contaminate the group.

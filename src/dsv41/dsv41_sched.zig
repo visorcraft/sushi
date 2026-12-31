@@ -1036,7 +1036,9 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
     const m = dsv41_state.modelOf(xfm) orelse return;
     if (m.serves_rows) {
         const hc = entry.prefix_cache orelse return;
-        const freed = if (ask.ablated)
+        const freed = if (!ask.flush_to_disk)
+            dsv41_prefix.discardSeats(hc, m, ask.bytes)
+        else if (ask.ablated)
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
@@ -1045,7 +1047,12 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
     }
     // Single-row load with an active request owning the sole state: never reset or release it as parked.
     if (group_sched.singleRowStateActive(entry, xfm)) return;
-    if (entry.prefix_cache) |hc| dsv41_prefix.releaseLive(hc, m, "admission");
+    if (entry.prefix_cache) |hc| {
+        if (ask.flush_to_disk)
+            dsv41_prefix.releaseLive(hc, m, "admission")
+        else
+            dsv41_prefix.discardLive(hc, m);
+    }
     dsv41_model.resetState(m);
     group_sched.syncAndTrim();
 }
@@ -1281,6 +1288,12 @@ const RestoreHooks = struct {
     pub fn unbind(dsv: *dsv41_model.Model) void {
         dsv41_model.unbindRows(dsv, null);
     }
+    pub fn otherActive(dsv: *dsv41_model.Model, slot: *Slot) bool {
+        if (!dsv.serves_rows) return false;
+        const cur = slotRequest(slot);
+        for (dsv.seats) |*seat| if (seat.holder != null and seat.holder != cur) return true;
+        return false;
+    }
 };
 
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
@@ -1329,7 +1342,7 @@ pub fn writeThrough(
     dsv41_prefix.writeThroughDsv41WithMeta(hc, dsv, slot.cache, prompt, slot.has_tools, media, .{
         .restored = slot.restored_disk,
         .media_chain = slot.media_chain,
-    }, cps, if (prompt_end) .prompt_end else .chunk);
+    }, cps, @import("../live_points.zig").Stage.prefill(prompt_end, slot.share_prefill));
     return true;
 }
 
@@ -1561,6 +1574,49 @@ test "issue #1656: seated DeepSeek restoreTarget leaves read-only and bypass slo
     try std.testing.expectEqual(@as(?*dsv41_model.Request, req_rw), m.seats[0].holder);
     dsv41_model.unbindRows(m, null);
     req_rw.reset();
+}
+
+test "dsv41 restoreEnd hooks: otherActive ignores parked seats, self, and single-row loads" {
+    const gpa = std.testing.allocator;
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = .{ .model_type = "deepseek_v41" };
+
+    const m = try gpa.create(dsv41_model.Model);
+    defer gpa.destroy(m);
+    m.gpa = gpa;
+    m.serves_rows = true;
+    const seats = try gpa.alloc(dsv41_model.Seat, 2);
+    defer gpa.free(seats);
+    seats[0] = .{};
+    seats[1] = .{};
+    m.seats = seats;
+
+    var box_cur: TestSlotBox = .{};
+    const slot_cur = box_cur.init(&xfm, &xfm.config, null);
+    box_cur.req = try sched.NativeRequest.create(.dsv41, gpa, dsv41_model.Request{});
+    defer if (box_cur.req) |*r| r.deinit();
+    const req_cur = box_cur.req.?.as(.dsv41, dsv41_model.Request).?;
+    var req_other: dsv41_model.Request = .{};
+
+    // Empty or parked seats (`holder == null`) -> false.
+    try std.testing.expect(!RestoreHooks.otherActive(m, slot_cur));
+
+    // Only self holds a seat -> false.
+    seats[1].holder = req_cur;
+    try std.testing.expect(!RestoreHooks.otherActive(m, slot_cur));
+
+    // Another seat held -> true for both seated and unseated slots.
+    seats[0].holder = &req_other;
+    try std.testing.expect(RestoreHooks.otherActive(m, slot_cur));
+    var box_unseated: TestSlotBox = .{};
+    const slot_unseated = box_unseated.init(&xfm, &xfm.config, null);
+    try std.testing.expect(RestoreHooks.otherActive(m, slot_unseated));
+
+    // Single-row load (`serves_rows == false`) -> always false.
+    m.serves_rows = false;
+    try std.testing.expect(!RestoreHooks.otherActive(m, slot_cur));
+    seats[0].holder = null;
+    seats[1].holder = null;
 }
 
 test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {

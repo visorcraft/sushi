@@ -400,7 +400,12 @@ pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 2 },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 2, .nsplit = 10 },
+    .{ .in_dim = 5120, .out_dim = 2304, .groups = 1, .kph = 2, .nsplit = 10 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 2 },
 };
 
 /// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
@@ -425,13 +430,18 @@ pub const NaxTuned = struct {
 /// Shared-expert shapes (`2560 -> 1280`, `640 -> 2560`) stay off this table so `shared_trellis`
 /// always receives `kph == 1` and `nsplit >= 2`.
 pub const NAX_TUNED = [_]NaxTuned{
-    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
-    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_all = .{ .kph = 4, .nsplit = 10 } },
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1, .ultra_all = .{ .kph = 2, .nsplit = 2 } },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 1, .nsplit = 8 } },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 4, .nsplit = 8 }, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 4 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    // Hy4.1-Flash 3072-hidden dense trunk on M5 Max Class.s (avoids kph=1 nsplit=27..32 over-splitting; preserves Ultra K3..K6 via skip_ultra).
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 8, .skip_ultra = true },
+    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 9, .skip_ultra = true },
+    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 1, .nsplit = 3, .skip_ultra = true },
+    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 1, .nsplit = 3, .skip_ultra = true },
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
@@ -443,44 +453,82 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 2048, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
 };
 
-/// K5 (`n == 80`) dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
+/// K4 (`n == 64`) dense trunk, DFly2.1 drafter, and 5120-hidden TP2/TP4/Aux/MTP overrides on `Class.d` GPUs (M5 Ultra).
+/// Eliminates fallback `nsplit >= 16` over-splitting on Hy4.1-Flash K4 trunk, DFly2.1, and DeepSeek-V4.1 projections.
+pub const NAX_ULTRA_K4 = [_]NaxTuned{
+    // Hy4.1-Flash K4 trunk & DFly2.1 drafter
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 16 },
+    .{ .in_dim = 3072, .out_dim = 18432, .groups = 1, .kph = 2, .nsplit = 6 },
+    .{ .in_dim = 9216, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 9 },
+    .{ .in_dim = 6144, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 12 },
+    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 3072, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 12 },
+    .{ .in_dim = 1024, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
+    // 5120-hidden TP2/TP4 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 5 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 8 },
+    // 5120-hidden Aux/MTP (in_shared_comp, comp_shared, idx_wq_b, idx_wk, mtp_main_proj, shared_dn)
+    .{ .in_dim = 5120, .out_dim = 2304, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 10 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 4, .nsplit = 5 },
+    .{ .in_dim = 512, .out_dim = 128, .groups = 1, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 15360, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 10 },
+    .{ .in_dim = 2304, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 6 },
+};
+
+/// K5 (`n == 80`) dense trunk overrides on `Class.d` GPUs (M5 Ultra).
 pub const NAX_ULTRA_K5 = [_]NaxTuned{
     // 5120-hidden TP4 (wq_b, wo_a, wo_b)
-    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 5 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
-    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 4 },
     // 5120-hidden TP2 (wq_b, wo_a, wo_b)
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
     .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
-    // Hy4.1-Flash dense trunk (matching NAX_ULTRA_K6 kph=4 geometry + conservative q_a/q_b sparse splits)
-    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
-    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
+    // 5120-hidden Aux/MTP (in_shared_comp, comp_shared, idx_wq_b, idx_wk, mtp_main_proj, shared_dn)
+    .{ .in_dim = 5120, .out_dim = 2304, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 10 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 4, .nsplit = 5 },
+    .{ .in_dim = 512, .out_dim = 128, .groups = 1, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 15360, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 2304, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 6 },
+    // Hy4.1-Flash dense trunk (384-TG wave-aligned wide splits + tuned narrow splits)
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 1, .nsplit = 16 },
+    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 8 },
     .{ .in_dim = 1024, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
-    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 2 },
+    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 1, .nsplit = 3 },
     .{ .in_dim = 3072, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
-    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 4, .nsplit = 2 },
-    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
+    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 1, .nsplit = 3 },
+    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 9 },
+    .{ .in_dim = 3072, .out_dim = 1536, .groups = 1, .kph = 2, .nsplit = 12 },
+    .{ .in_dim = 1536, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 6 },
+    .{ .in_dim = 3072, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 12 },
+    .{ .in_dim = 1024, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
 };
 
-/// Default-ON K6 (`n == 96`) 5120-hidden TP2/TP1 trunk & `lm_head` overrides on `matrix_g17` `Class.d` (M5 Ultra);
-/// explicit `SUSHI_TRELLIS_M5U_K6_TRUNK=0` or `SUSHI_M5U_KERNEL_OPT=0` opts out back to fallback schedules.
-/// Fixes fallback over-splitting (`lm_head` 5,050 TGs -> 505 folded, `wq_b` 640 TGs -> 128 folded with in-register
-/// tail RoPE, `wo_a` 512 TGs -> 128 TGs / 4x fewer partials), `in_shared` `kph=1 -> 2` (`NAX_K32` 16x16x32 + 2x
-/// threads/core + 4 KB TG at `nsplit=20`), and `wo_b` 160-TG cliff (`nsplit=4 -> 8`, 320 TGs = exact 4.0/5.0 waves
-/// on 80c/64c M5 Ultra).
+/// Default-ON K6 (`n == 96`) 5120-hidden TP1/TP2/TP4 trunk & `lm_head` overrides on `matrix_g17` `Class.d` (M5 Ultra);
+/// explicit `SUSHI_TRELLIS_M5U_K6_TRUNK=0` or `SUSHI_M5U_KERNEL_OPT=0` opts out back to fallback / `NAX_TUNED` schedules.
 pub const NAX_ULTRA_K6_WIDE = [_]NaxTuned{
-    // 5120-hidden TP2 sharded lm_head (5120 -> 64640) — mirrors TP1 K6 (kph=2, nsplit=1, folded).
-    .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
-    // 5120-hidden in_shared (wq_a + wkv: 5120 -> 1792) — 280 TGs, NAX_K32 (2x threads/core, 4 KB TG, 1 chunk).
-    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 2, .nsplit = 20 },
-    // 5120-hidden TP2 (wq_b, wo_a, wo_b) — wo_b uses nsplit=8 (320 TGs) to avoid the 160-TG M5 Ultra cliff.
+    // 5120-hidden TP2 sharded lm_head (5120 -> 64640) — 1010 TGs (kph=2, nsplit=2).
+    .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 2 },
+    // 5120-hidden in_shared (wq_a + wkv: 5120 -> 1792) — 140 TGs (kph=4, nsplit=10).
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 10 },
+    // 5120-hidden TP2 (wq_b, wo_a, wo_b) — wo_b uses 4/8 (320 TGs = 4.0/5.0 waves on 80c/64c).
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
-    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 8 },
-    // 5120-hidden TP1 (wq_b, wo_a) — mirrors K5 ultra_k5.
-    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 8 },
+    // 5120-hidden TP1 (wq_b, wo_a) — wq_b uses 4/2 (512 TGs); wo_a keeps 4/2 for safe 64c+80c R=1 wo_pair parity.
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 2 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 2 },
+    // 5120-hidden TP4 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 5 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 8 },
 };
 
 pub fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
@@ -500,15 +548,39 @@ pub fn m5uK6TrunkOn() bool {
     return m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true;
 }
 
-/// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
+/// K6 (`n == 96`) dense trunk and 5120-hidden Aux/MTP overrides on `Class.d` GPUs (M5 Ultra).
 pub const NAX_ULTRA_K6 = [_]NaxTuned{
-    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
-    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
+    // Hy4.1-Flash dense trunk
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 16 },
+    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 16 },
     .{ .in_dim = 1024, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
-    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 2 },
+    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 3 },
     .{ .in_dim = 3072, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
     .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 4, .nsplit = 2 },
     .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
+    .{ .in_dim = 3072, .out_dim = 1536, .groups = 1, .kph = 2, .nsplit = 12 },
+    .{ .in_dim = 1536, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 6 },
+    .{ .in_dim = 3072, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 6 },
+    .{ .in_dim = 1024, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
+    // 5120-hidden Aux/MTP (safe because `preferUltraScalarRow1` checks `NAX_ULTRA_SCALAR_R1` explicitly)
+    .{ .in_dim = 5120, .out_dim = 2304, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 1024, .groups = 1, .kph = 4, .nsplit = 10 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 4, .nsplit = 5 },
+    .{ .in_dim = 512, .out_dim = 128, .groups = 1, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 15360, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 10 },
+    .{ .in_dim = 2304, .out_dim = 5120, .groups = 1, .kph = 4, .nsplit = 6 },
+    .{ .in_dim = 5120, .out_dim = 4608, .groups = 1, .kph = 4, .nsplit = 10 },
+};
+
+/// Explicit wide Hy4.1-Flash dense trunk shapes that route to single-row scalar SIMD (`rows_thru_counted_1_1_4`)
+/// at `rows == 1` on `Class.d` NAX (`n == 80 or n == 96`, `groups == 1`), avoiding 16-row MMA lane padding
+/// while narrow Hy4 shapes and all 5120-hidden DS4.1 shapes stay strictly on tuned `rows_nax`.
+pub const NAX_ULTRA_SCALAR_R1 = [_]struct { in_dim: c_int, out_dim: c_int }{
+    .{ .in_dim = 16384, .out_dim = 3072 },
+    .{ .in_dim = 3072, .out_dim = 16384 },
+    .{ .in_dim = 3072, .out_dim = 8192 },
+    .{ .in_dim = 13824, .out_dim = 3072 },
+    .{ .in_dim = 3072, .out_dim = 13824 },
 };
 
 // ---- Shared low-level predicates ----
@@ -771,6 +843,14 @@ fn clampMinRows(val: c_int, default_val: c_int) c_int {
     return if (val >= 1 and val <= ROWS_SMAT_MAX + 1) val else default_val;
 }
 
+/// Default `shared_smat` row threshold on wide non-NAX Pro/Max/Ultra tile-major DSv4.1 MoE.
+pub const WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS: c_int = 4;
+
+fn isWideNonNaxDs41(geo: Geometry, profile: device.Profile) bool {
+    const wide_class = profile.class == .s or profile.class == .c or profile.class == .d;
+    return !profile.has(.matrix_g17) and wide_class and geo.tile_major and isWideSgsGeometry(geo);
+}
+
 fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, default_val: c_int) c_int {
     const v = cache.load(.acquire);
     if (v >= 0) return v;
@@ -784,6 +864,28 @@ fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, defaul
     return clamped;
 }
 
+fn envMinRowsOverride(cache: *std.atomic.Value(i32), comptime suffix: []const u8) ?c_int {
+    const v = cache.load(.acquire);
+    if (v == 0) return null;
+    if (v > 0) return v;
+    const raw = trellisEnvSlice(suffix) orelse {
+        cache.store(0, .release);
+        return null;
+    };
+    const parsed = std.fmt.parseInt(c_int, raw, 10) catch {
+        cache.store(0, .release);
+        return null;
+    };
+    const clamped = clampMinRows(parsed, PROJECT_ROWS_MAX + 1);
+    cache.store(clamped, .release);
+    return clamped;
+}
+
+fn sharedSmatMinRowsOverride() ?c_int {
+    if (comptime @import("build_options").test_seams) if (sharedSmatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    return envMinRowsOverride(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS");
+}
+
 /// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn smatMinRows() c_int {
@@ -794,12 +896,29 @@ pub fn smatMinRows() c_int {
 /// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn sharedSmatMinRows() c_int {
-    if (comptime @import("build_options").test_seams) if (sharedSmatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
-    return envMinRows(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+    return sharedSmatMinRowsOverride() orelse PROJECT_ROWS_MAX + 1;
 }
 
-/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `sharedSmatMinRows()..16`,
+/// Effective `shared_smat` row threshold for `(geo, profile, exact_routed)`: honors an explicit override,
+/// else lowers to `WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS` (`4`) on non-exact (`!exact_routed`) wide non-NAX
+/// Pro/Max/Ultra tile-major DSv4.1 while keeping `PROJECT_ROWS_MAX + 1` (`9`) when `1..8` bit-exactness is active.
+pub fn sharedSmatMinRowsFor(geo: Geometry, profile: device.Profile, exact_routed: bool) c_int {
+    if (sharedSmatMinRowsOverride()) |v| return v;
+    if (!exact_routed and isWideNonNaxDs41(geo, profile)) return WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS;
+    return PROJECT_ROWS_MAX + 1;
+}
+
+/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `min_r..16`,
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present).
+pub fn sharedSmatActiveFor(geo: Geometry, rows: c_int, profile: device.Profile, has_shared_scales: bool, overrides: Overrides) bool {
+    const min_r = sharedSmatMinRowsFor(geo, profile, overrides.routed_nax_off);
+    return !overrides.shared_nax_off and
+        rows >= min_r and rows <= ROWS_SMAT_MAX and
+        geo.hidden > 0 and geo.inter >= 512 and
+        @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
+        has_shared_scales;
+}
+
 pub fn sharedSmatActive(geo: Geometry, rows: c_int, has_shared_scales: bool, overrides: Overrides) bool {
     const min_r = sharedSmatMinRows();
     return !overrides.shared_nax_off and
@@ -1024,7 +1143,7 @@ pub fn decodePolicy(
             down_kind = .prepared;
             group = if (eligible) raggedGroup(geo, rows, nslots, true, overrides) else 0;
             shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
-            shared_smat = eligible and !shared_nax and sharedSmatActive(geo, rows, has_shared_scales, overrides);
+            shared_smat = eligible and !shared_nax and sharedSmatActiveFor(geo, rows, profile, has_shared_scales, overrides);
             shared_first = overrides.shared_first orelse true;
             routed_nax_prefill = eligible and routedNaxPrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
             routed_nax_i8 = eligible and routedNaxI8PrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
@@ -1049,22 +1168,26 @@ pub fn decodePolicy(
     const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     const final_group: c_int = if (wide_snax) 4 else group;
+    const shared_linear = shared_nax or shared_smat;
     const none_pair_nsg = mode == .none and (final_group == 0 or (final_group == 2 and !lowRegPairG2(profile)));
     const none_down_nsg = mode == .none and final_group <= 2;
-    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or none_pair_nsg);
-    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or none_down_nsg);
+    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or none_pair_nsg);
+    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or none_down_nsg);
     const wide_sgs_pair_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
     const wide_sgs_down_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 4 and isWideSgsGeometry(geo);
+    const wide_non_nax_ds41 = isWideNonNaxDs41(geo, profile);
+    const m4_smat_pair_default = wide_non_nax_ds41 and shared_smat and final_group <= 2;
+    const m4_srows_split1_default = wide_non_nax_ds41 and mode == .ungated_fused and !shared_linear and !overrides.shared_nax_off and !overrides.routed_nax_off and final_group == 2;
     const square_1536_pair_default = none_pair_nsg and isSquare1536Geometry(geo);
     const square_1536_down_default = none_down_nsg and isSquare1536Geometry(geo);
-    const allow_split1 = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4 and isWideSgsGeometry(geo)) or square_1536_pair_default);
-    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default or square_1536_pair_default, overrides.pair_splits);
+    const allow_split1 = eligible and pair_kind == .prepared and ((((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or m4_srows_split1_default) and isWideSgsGeometry(geo)) or square_1536_pair_default);
+    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default or m4_smat_pair_default or m4_srows_split1_default or square_1536_pair_default, overrides.pair_splits);
     const pair_k_tiles: c_int = if (geo.hidden > 0 and pair_nsplit > 0 and @rem(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16) == 0)
         @divExact(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16)
     else
         0;
     const down_k_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 0;
-    const pair_sgs_default: u32 = if (wide_sgs_pair_default) 16 else if (square_1536_pair_default) 8 else 4;
+    const pair_sgs_default: u32 = if (wide_sgs_pair_default) 16 else if (m4_smat_pair_default or square_1536_pair_default) 8 else 4;
     const down_sgs_default: u32 = if (wide_sgs_down_default) 6 else if (square_1536_down_default) 8 else 4;
     const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse pair_sgs_default) else 4;
     const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse down_sgs_default) else 4;
@@ -1238,6 +1361,11 @@ fn rowsLaunch(
             return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
         }
     };
+    if (nax and n == 64 and profile.class == .d) for (NAX_ULTRA_K4) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
+        }
+    };
     if (nax and n == 80 and profile.class == .d) for (NAX_ULTRA_K5) |t| {
         if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
             return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
@@ -1314,16 +1442,14 @@ pub fn rowsGeometryArm(
     return g;
 }
 
-/// Wide `kph=4` dense trunk shapes (`NAX_ULTRA_K6`: `16384->3072`, `8192->3072`, `1024->16384`,
-/// `3072->16384`, `3072->8192`, `3072->13824`, `13824->3072`) and narrow `3072/1536` trunk shapes
-/// (`out_dim <= 6144`) routed to the single-row scalar SIMD arm (`rows_thru_counted_1_1_4`) at
-/// `rows == 1` only on `Class.d` NAX (`n == 80 or n == 96`, `groups == 1`), avoiding 16-row MMA
-/// lane padding at `rows == 1` while keeping `rows >= 2` strictly on `rows_nax`.
+/// Wide Hy4.1-Flash dense trunk shapes (`NAX_ULTRA_SCALAR_R1`) routed to the single-row scalar SIMD
+/// arm (`rows_thru_counted_1_1_4`) at `rows == 1` only on `Class.d` NAX (`n == 80 or n == 96`,
+/// `groups == 1`), avoiding 16-row MMA lane padding at `rows == 1` while keeping `rows >= 2` and
+/// narrow shapes (`3072->1536`, `1536->3072`, `3072->1024`) strictly on tuned `rows_nax`.
 pub fn preferUltraScalarRow1(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, profile: device.Profile) bool {
     if (profile.class != .d or rows != 1 or groups != 1 or (n != 80 and n != 96)) return false;
-    if ((in_dim == 3072 or in_dim == 1536) and out_dim <= 6144) return true;
-    for (NAX_ULTRA_K6) |t| {
-        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) return true;
+    for (NAX_ULTRA_SCALAR_R1) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim) return true;
     }
     return false;
 }
@@ -1784,32 +1910,81 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             const lm_u_all = rowsGeometry(5120, 129280, rows, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax_all = true }, p, null, null, .{});
             try t.expect(lm_u_all.nax and lm_u_all.kph == 2 and lm_u_all.nsplit == 1 and rowsFolds(lm_u_all));
         }
+        // Every NAX table must keep `(in_dim, out_dim, groups)` keys strictly unique, and no NAX_ULTRA_K4/K5/K6
+        // row may be shadowed by a non-skip_ultra NAX_TUNED entry or by NAX_ULTRA_K6_WIDE.
+        for ([_][]const NaxTuned{ &NAX_TUNED, &NAX_ULTRA_K4, &NAX_ULTRA_K5, &NAX_ULTRA_K6, &NAX_ULTRA_K6_WIDE }) |tbl| {
+            for (tbl, 0..) |a, i| {
+                for (tbl[i + 1 ..]) |b| {
+                    try t.expect(!(a.in_dim == b.in_dim and a.out_dim == b.out_dim and a.groups == b.groups));
+                }
+            }
+        }
+        for (NAX_ULTRA_SCALAR_R1, 0..) |a, i| {
+            for (NAX_ULTRA_SCALAR_R1[i + 1 ..]) |b| {
+                try t.expect(!(a.in_dim == b.in_dim and a.out_dim == b.out_dim));
+            }
+        }
+        for ([_][]const NaxTuned{ &NAX_ULTRA_K4, &NAX_ULTRA_K5, &NAX_ULTRA_K6 }) |tbl| {
+            for (tbl) |u| {
+                for (NAX_TUNED) |nt| {
+                    if (nt.in_dim == u.in_dim and nt.out_dim == u.out_dim and nt.groups == u.groups) {
+                        try t.expect(nt.skip_ultra);
+                    }
+                }
+            }
+        }
+        for (NAX_ULTRA_K6) |u| {
+            for (NAX_ULTRA_K6_WIDE) |w| {
+                try t.expect(!(w.in_dim == u.in_dim and w.out_dim == u.out_dim and w.groups == u.groups));
+            }
+        }
+        const k4_in = rowsGeometry(5120, 1792, 4, 1, 64, exact_wide, p, null, null, .{});
+        try t.expect(k4_in.nax and k4_in.kph == 4 and k4_in.nsplit == 10 and k4_in.unr == 2);
         const k5 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
-        try t.expect(k5.nax and k5.kph == 1 and k5.nsplit == 20);
+        try t.expect(k5.nax and k5.kph == 4 and k5.nsplit == 10 and k5.unr == 2);
+        const k4_qb = rowsGeometry(1280, 32768, 4, 1, 64, exact_wide, p, null, null, .{});
+        try t.expect(k4_qb.nax and k4_qb.kph == 2 and k4_qb.nsplit == 2 and k4_qb.unr == 2 and !rowsFolds(k4_qb));
+        const k5_qb = rowsGeometry(1280, 32768, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(k5_qb.nax and k5_qb.kph == 2 and k5_qb.nsplit == 2 and k5_qb.unr == 2 and !rowsFolds(k5_qb));
         const engram_u = rowsGeometry(6144, 25600, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(engram_u.nax and engram_u.kph == 2 and engram_u.nsplit == 4);
-        // 8192 -> 5120 (`wo_b`) avoids the 160-TG (40x4) cliff across all rates (K4/K5/K6 -> 40x8 = 320 TGs) on Class.d.
-        for ([_]c_int{ 64, 80, 96 }) |rate_n| {
-            const wob = rowsGeometry(8192, 5120, 4, 1, rate_n, exact_wide, p, null, null, .{});
-            try t.expect(wob.nax and wob.kph == 1 and wob.nsplit == 8);
+        // 8192 -> 5120 (`wo_b`) uses 4/8 on K4/K6 (`ultra_all`) and keeps 1/8 on K5 (`ultra_k5`) on Class.d (320 TGs).
+        for ([_]struct { n: c_int, kph: c_int }{
+            .{ .n = 64, .kph = 4 },
+            .{ .n = 80, .kph = 1 },
+            .{ .n = 96, .kph = 4 },
+        }) |wc| {
+            const wob = rowsGeometry(8192, 5120, 4, 1, wc.n, exact_wide, p, null, null, .{});
+            try t.expect(wob.nax and wob.kph == wc.kph and wob.nsplit == 8 and wob.unr == 2);
         }
         const lm_u = rowsGeometry(5120, 129280, 9, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax = true }, p, null, null, .{});
         try t.expect(lm_u.nax and lm_u.kph == 2 and lm_u.nsplit == 1 and rowsFolds(lm_u));
-        const skip_u = rowsGeometry(6144, 2560, 4, 1, 64, exact_wide, p, null, null, .{});
-        try t.expect(skip_u.nax and skip_u.kph == 1 and skip_u.nsplit == 16);
+        // Qwen3.8 shapes stay `.skip_ultra = true` on Class.d across K4/K5/K6.
+        for ([_]struct { in: c_int, out: c_int, nsplit: c_int }{
+            .{ .in = 6144, .out = 2560, .nsplit = 16 },
+            .{ .in = 2560, .out = 16384, .nsplit = 5 },
+            .{ .in = 2560, .out = 13312, .nsplit = 5 },
+            .{ .in = 2560, .out = 248320, .nsplit = 1 },
+        }) |qw| {
+            for ([_]c_int{ 64, 80, 96 }) |rn| {
+                const skip_u = rowsGeometry(qw.in, qw.out, 4, 1, rn, exact_wide, p, null, null, .{});
+                try t.expect(skip_u.nax and skip_u.kph == 1 and skip_u.nsplit == qw.nsplit);
+            }
+        }
         const uk6 = rowsGeometry(1024, 16384, 2, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(uk6.nax and uk6.kph == 4 and uk6.nsplit == 1 and rowsFolds(uk6));
         const uk6_r1 = rowsGeometry(1024, 16384, 1, 1, 96, exact_wide, p, null, null, .{});
-        try t.expect(!uk6_r1.nax and !uk6_r1.smat and uk6_r1.tgrp == 1 and uk6_r1.kph == 4);
+        try t.expect(uk6_r1.nax and !uk6_r1.smat and uk6_r1.kph == 4 and uk6_r1.nsplit == 1 and rowsFolds(uk6_r1));
+        const wide_r1 = rowsGeometry(16384, 3072, 1, 1, 96, exact_wide, p, null, null, .{});
+        try t.expect(!wide_r1.nax and !wide_r1.smat and wide_r1.tgrp == 1 and wide_r1.kph == 4);
         try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
-        // NAX_ULTRA_K5: DS4.1 TP4 & TP2 K5 dense trunk shapes (unr == 2 across rows 1..16);
-        // wide `NAX_ULTRA_K6` shapes route rows==1 to scalar SIMD and rows 2..16 to NAX `kph=4`.
+        // NAX_ULTRA_K5: DS4.1 TP4, TP2, and Aux/MTP K5 dense trunk shapes (unr == 2 across rows 1..16).
         const tp4_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, p, null, null, .{});
-        try t.expect(tp4_qb.nax and tp4_qb.kph == 4 and tp4_qb.nsplit == 1 and rowsFolds(tp4_qb));
+        try t.expect(tp4_qb.nax and tp4_qb.kph == 4 and tp4_qb.nsplit == 5 and !rowsFolds(tp4_qb));
         const tp4_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, p, null, null, .{});
         try t.expect(tp4_oa.nax and tp4_oa.kph == 4 and tp4_oa.nsplit == 4);
         const tp4_ob = rowsGeometry(2048, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
-        try t.expect(tp4_ob.nax and tp4_ob.kph == 2 and tp4_ob.nsplit == 4);
+        try t.expect(tp4_ob.nax and tp4_ob.kph == 4 and tp4_ob.nsplit == 4);
         const tp2_qb = rowsGeometry(1280, 16384, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(tp2_qb.nax and tp2_qb.kph == 4 and tp2_qb.nsplit == 1 and rowsFolds(tp2_qb));
         const tp2_oa = rowsGeometry(4096, 1024, 4, 4, 80, exact_wide, p, null, null, .{});
@@ -1828,51 +2003,125 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
                 }
             }
         }
-        // Hy4.1-Flash K5 & K6 dense trunk shapes match exact (kph, nsplit, nax, unr, rowsFolds).
-        const hy4_k5_cases = [_]struct { in: c_int, out: c_int, kph: c_int, nsplit: c_int }{
-            .{ .in = 16384, .out = 3072, .kph = 4, .nsplit = 8 },
-            .{ .in = 8192, .out = 3072, .kph = 4, .nsplit = 8 },
-            .{ .in = 1024, .out = 16384, .kph = 4, .nsplit = 1 },
-            .{ .in = 3072, .out = 16384, .kph = 4, .nsplit = 2 },
-            .{ .in = 3072, .out = 8192, .kph = 4, .nsplit = 2 },
-            .{ .in = 3072, .out = 13824, .kph = 4, .nsplit = 2 },
-            .{ .in = 13824, .out = 3072, .kph = 4, .nsplit = 9 },
+        // NAX_ULTRA_K4: Hy4.1-Flash K4 trunk, DFly2.1, and DS4.1 TP2/TP4/Aux/MTP shapes resolve across rows 1..16 on M5 Ultra (n=64),
+        // keeping K3 (n=48) and non-Ultra M5 Max (Class.s) unchanged.
+        for (NAX_ULTRA_K4) |entry| {
+            for (1..17) |r| {
+                const rows_c: c_int = @intCast(r);
+                const g = rowsGeometry(entry.in_dim, entry.out_dim, rows_c, entry.groups, 64, exact_wide, p, null, null, .{});
+                try t.expect(g.nax and g.kph == entry.kph and g.nsplit == entry.nsplit and g.unr == 2);
+                try t.expectEqual(entry.nsplit == 1, rowsFolds(g));
+            }
+        }
+        // Hy4.1-Flash K4/K5/K6 dense trunk shapes match exact M5 Ultra splits per rate, keep K3 (n=48)
+        // on heuristic fallback (`skip_ultra = true`), and keep M5 Max (Class.s) 100% invariant across all rates.
+        const hy4_ultra_cases = [_]struct {
+            in: c_int,
+            out: c_int,
+            k4_kph: c_int,
+            k4_nsplit: c_int,
+            k5_kph: c_int,
+            k5_nsplit: c_int,
+            k6_kph: c_int,
+            k6_nsplit: c_int,
+            ultra_k3_nsplit: c_int,
+            max_kph: c_int,
+            max_nsplit: c_int,
+        }{
+            .{ .in = 16384, .out = 3072, .k4_kph = 4, .k4_nsplit = 16, .k5_kph = 1, .k5_nsplit = 16, .k6_kph = 4, .k6_nsplit = 16, .ultra_k3_nsplit = 32, .max_kph = 2, .max_nsplit = 8 },
+            .{ .in = 8192, .out = 3072, .k4_kph = 2, .k4_nsplit = 8, .k5_kph = 2, .k5_nsplit = 8, .k6_kph = 4, .k6_nsplit = 16, .ultra_k3_nsplit = 16, .max_kph = 1, .max_nsplit = 16 },
+            .{ .in = 1024, .out = 16384, .k4_kph = 1, .k4_nsplit = 4, .k5_kph = 4, .k5_nsplit = 1, .k6_kph = 4, .k6_nsplit = 1, .ultra_k3_nsplit = 4, .max_kph = 1, .max_nsplit = 4 },
+            .{ .in = 3072, .out = 16384, .k4_kph = 1, .k4_nsplit = 6, .k5_kph = 1, .k5_nsplit = 3, .k6_kph = 2, .k6_nsplit = 3, .ultra_k3_nsplit = 6, .max_kph = 1, .max_nsplit = 3 },
+            .{ .in = 3072, .out = 8192, .k4_kph = 1, .k4_nsplit = 6, .k5_kph = 4, .k5_nsplit = 2, .k6_kph = 4, .k6_nsplit = 2, .ultra_k3_nsplit = 6, .max_kph = 1, .max_nsplit = 6 },
+            .{ .in = 3072, .out = 13824, .k4_kph = 1, .k4_nsplit = 6, .k5_kph = 1, .k5_nsplit = 3, .k6_kph = 4, .k6_nsplit = 2, .ultra_k3_nsplit = 6, .max_kph = 1, .max_nsplit = 3 },
+            .{ .in = 13824, .out = 3072, .k4_kph = 1, .k4_nsplit = 27, .k5_kph = 2, .k5_nsplit = 9, .k6_kph = 4, .k6_nsplit = 9, .ultra_k3_nsplit = 27, .max_kph = 2, .max_nsplit = 9 },
+            .{ .in = 3072, .out = 1536, .k4_kph = 1, .k4_nsplit = 24, .k5_kph = 2, .k5_nsplit = 12, .k6_kph = 2, .k6_nsplit = 12, .ultra_k3_nsplit = 24, .max_kph = 1, .max_nsplit = 24 },
+            .{ .in = 1536, .out = 3072, .k4_kph = 1, .k4_nsplit = 12, .k5_kph = 2, .k5_nsplit = 6, .k6_kph = 2, .k6_nsplit = 6, .ultra_k3_nsplit = 12, .max_kph = 1, .max_nsplit = 12 },
+            .{ .in = 3072, .out = 1024, .k4_kph = 4, .k4_nsplit = 12, .k5_kph = 4, .k5_nsplit = 12, .k6_kph = 4, .k6_nsplit = 6, .ultra_k3_nsplit = 24, .max_kph = 1, .max_nsplit = 24 },
+            .{ .in = 1024, .out = 8192, .k4_kph = 4, .k4_nsplit = 2, .k5_kph = 4, .k5_nsplit = 2, .k6_kph = 4, .k6_nsplit = 2, .ultra_k3_nsplit = 8, .max_kph = 1, .max_nsplit = 8 },
+            .{ .in = 3072, .out = 18432, .k4_kph = 2, .k4_nsplit = 6, .k5_kph = 1, .k5_nsplit = 6, .k6_kph = 1, .k6_nsplit = 6, .ultra_k3_nsplit = 6, .max_kph = 1, .max_nsplit = 6 },
+            .{ .in = 9216, .out = 3072, .k4_kph = 2, .k4_nsplit = 9, .k5_kph = 1, .k5_nsplit = 18, .k6_kph = 1, .k6_nsplit = 18, .ultra_k3_nsplit = 18, .max_kph = 1, .max_nsplit = 18 },
+            .{ .in = 6144, .out = 3072, .k4_kph = 4, .k4_nsplit = 12, .k5_kph = 1, .k5_nsplit = 16, .k6_kph = 1, .k6_nsplit = 16, .ultra_k3_nsplit = 16, .max_kph = 1, .max_nsplit = 16 },
         };
-        for (hy4_k5_cases) |c| {
+        for (hy4_ultra_cases) |c| {
+            const g4 = rowsGeometry(c.in, c.out, 4, 1, 64, exact_wide, p, null, null, .{});
+            try t.expect(g4.nax and g4.kph == c.k4_kph and g4.nsplit == c.k4_nsplit and g4.unr == 2);
             const g5 = rowsGeometry(c.in, c.out, 4, 1, 80, exact_wide, p, null, null, .{});
-            try t.expect(g5.nax and g5.kph == c.kph and g5.nsplit == c.nsplit and g5.unr == 2);
-            try t.expectEqual(c.nsplit == 1, rowsFolds(g5));
-            const g_max = rowsGeometry(c.in, c.out, 4, 1, 80, exact_wide, prof_m5_max, null, null, .{});
-            try t.expect(g_max.nax and g_max.kph == 1);
+            try t.expect(g5.nax and g5.kph == c.k5_kph and g5.nsplit == c.k5_nsplit and g5.unr == 2);
+            try t.expectEqual(c.k5_nsplit == 1, rowsFolds(g5));
+            const g6 = rowsGeometry(c.in, c.out, 4, 1, 96, exact_wide, p, null, null, .{});
+            try t.expect(g6.nax and g6.kph == c.k6_kph and g6.nsplit == c.k6_nsplit and g6.unr == 2);
+            try t.expectEqual(c.k6_nsplit == 1, rowsFolds(g6));
+            for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+                const g3 = rowsGeometry(c.in, c.out, rows, 1, 48, exact_wide, p, null, null, .{});
+                try t.expect(g3.nax and g3.kph == 1 and g3.nsplit == c.ultra_k3_nsplit);
+            }
+            for ([_]c_int{ 48, 64, 80, 96 }) |max_n| {
+                for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+                    const g_max = rowsGeometry(c.in, c.out, rows, 1, max_n, exact_wide, prof_m5_max, null, null, .{});
+                    try t.expect(g_max.nax and g_max.tgrp == 4 and g_max.kph == c.max_kph and g_max.nsplit == c.max_nsplit and g_max.unr == 2);
+                }
+            }
+        }
+        // DS4.1 K4/K5/K6 TP1/TP2/TP4 & Aux/MTP shapes match exact M5 Ultra splits per rate while keeping
+        // M5 Max (Class.s) 100% invariant across all rates.
+        const ds41_ultra_cases = [_]struct {
+            in: c_int,
+            out: c_int,
+            groups: c_int,
+            k4_kph: c_int,
+            k4_nsplit: c_int,
+            k5_kph: c_int,
+            k5_nsplit: c_int,
+            k6_kph: c_int,
+            k6_nsplit: c_int,
+            max_kph: c_int,
+            max_nsplit: c_int,
+        }{
+            .{ .in = 5120, .out = 1792, .groups = 1, .k4_kph = 4, .k4_nsplit = 10, .k5_kph = 4, .k5_nsplit = 10, .k6_kph = 4, .k6_nsplit = 10, .max_kph = 4, .max_nsplit = 5 },
+            .{ .in = 1280, .out = 32768, .groups = 1, .k4_kph = 2, .k4_nsplit = 2, .k5_kph = 2, .k5_nsplit = 2, .k6_kph = 4, .k6_nsplit = 2, .max_kph = 2, .max_nsplit = 1 },
+            .{ .in = 8192, .out = 5120, .groups = 1, .k4_kph = 4, .k4_nsplit = 8, .k5_kph = 1, .k5_nsplit = 8, .k6_kph = 4, .k6_nsplit = 8, .max_kph = 2, .max_nsplit = 4 },
+            .{ .in = 4096, .out = 1024, .groups = 8, .k4_kph = 2, .k4_nsplit = 8, .k5_kph = 4, .k5_nsplit = 2, .k6_kph = 4, .k6_nsplit = 2, .max_kph = 2, .max_nsplit = 8 },
+            .{ .in = 1280, .out = 16384, .groups = 1, .k4_kph = 2, .k4_nsplit = 5, .k5_kph = 4, .k5_nsplit = 1, .k6_kph = 4, .k6_nsplit = 1, .max_kph = 1, .max_nsplit = 5 },
+            .{ .in = 1280, .out = 8192, .groups = 1, .k4_kph = 4, .k4_nsplit = 5, .k5_kph = 4, .k5_nsplit = 5, .k6_kph = 4, .k6_nsplit = 5, .max_kph = 1, .max_nsplit = 5 },
+            .{ .in = 4096, .out = 1024, .groups = 4, .k4_kph = 4, .k4_nsplit = 4, .k5_kph = 4, .k5_nsplit = 4, .k6_kph = 4, .k6_nsplit = 4, .max_kph = 1, .max_nsplit = 16 },
+            .{ .in = 4096, .out = 1024, .groups = 2, .k4_kph = 4, .k4_nsplit = 4, .k5_kph = 4, .k5_nsplit = 4, .k6_kph = 4, .k6_nsplit = 4, .max_kph = 1, .max_nsplit = 32 },
+            .{ .in = 4096, .out = 5120, .groups = 1, .k4_kph = 4, .k4_nsplit = 8, .k5_kph = 2, .k5_nsplit = 4, .k6_kph = 4, .k6_nsplit = 8, .max_kph = 1, .max_nsplit = 8 },
+            .{ .in = 2048, .out = 5120, .groups = 1, .k4_kph = 4, .k4_nsplit = 8, .k5_kph = 4, .k5_nsplit = 4, .k6_kph = 4, .k6_nsplit = 8, .max_kph = 1, .max_nsplit = 8 },
+            .{ .in = 5120, .out = 2304, .groups = 1, .k4_kph = 4, .k4_nsplit = 8, .k5_kph = 4, .k5_nsplit = 8, .k6_kph = 4, .k6_nsplit = 8, .max_kph = 1, .max_nsplit = 20 },
+            .{ .in = 5120, .out = 1024, .groups = 1, .k4_kph = 4, .k4_nsplit = 10, .k5_kph = 4, .k5_nsplit = 10, .k6_kph = 4, .k6_nsplit = 10, .max_kph = 1, .max_nsplit = 40 },
+            .{ .in = 1280, .out = 4096, .groups = 1, .k4_kph = 4, .k4_nsplit = 5, .k5_kph = 4, .k5_nsplit = 5, .k6_kph = 4, .k6_nsplit = 5, .max_kph = 1, .max_nsplit = 10 },
+            .{ .in = 512, .out = 128, .groups = 1, .k4_kph = 4, .k4_nsplit = 4, .k5_kph = 4, .k5_nsplit = 4, .k6_kph = 4, .k6_nsplit = 4, .max_kph = 1, .max_nsplit = 4 },
+            .{ .in = 15360, .out = 5120, .groups = 1, .k4_kph = 4, .k4_nsplit = 10, .k5_kph = 2, .k5_nsplit = 5, .k6_kph = 4, .k6_nsplit = 10, .max_kph = 1, .max_nsplit = 30 },
+            .{ .in = 2304, .out = 5120, .groups = 1, .k4_kph = 4, .k4_nsplit = 6, .k5_kph = 4, .k5_nsplit = 6, .k6_kph = 4, .k6_nsplit = 6, .max_kph = 1, .max_nsplit = 9 },
+            .{ .in = 5120, .out = 4608, .groups = 1, .k4_kph = 1, .k4_nsplit = 10, .k5_kph = 1, .k5_nsplit = 10, .k6_kph = 4, .k6_nsplit = 10, .max_kph = 1, .max_nsplit = 10 },
+        };
+        for (ds41_ultra_cases) |c| {
+            for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+                const g4 = rowsGeometry(c.in, c.out, rows, c.groups, 64, exact_wide, p, null, null, .{});
+                try t.expect(g4.nax and g4.kph == c.k4_kph and g4.nsplit == c.k4_nsplit and g4.unr == 2);
+                const g5 = rowsGeometry(c.in, c.out, rows, c.groups, 80, exact_wide, p, null, null, .{});
+                try t.expect(g5.nax and g5.kph == c.k5_kph and g5.nsplit == c.k5_nsplit and g5.unr == 2);
+                const g6 = rowsGeometry(c.in, c.out, rows, c.groups, 96, exact_wide, p, null, null, .{});
+                try t.expect(g6.nax and g6.kph == c.k6_kph and g6.nsplit == c.k6_nsplit and g6.unr == 2);
+                for ([_]c_int{ 48, 64, 80, 96 }) |max_n| {
+                    const g_max = rowsGeometry(c.in, c.out, rows, c.groups, max_n, exact_wide, prof_m5_max, null, null, .{});
+                    try t.expect(g_max.nax and g_max.tgrp == 4 and g_max.kph == c.max_kph and g_max.nsplit == c.max_nsplit and g_max.unr == 2);
+                }
+            }
         }
         for (NAX_ULTRA_K6) |entry| {
             const g6 = rowsGeometry(entry.in_dim, entry.out_dim, 4, entry.groups, 96, exact_wide, p, null, null, .{});
             try t.expect(g6.nax and g6.kph == entry.kph and g6.nsplit == entry.nsplit and g6.unr == 2);
             try t.expectEqual(entry.nsplit == 1, rowsFolds(g6));
         }
-        // K3/K4 (n=48, 64) stay off NAX_ULTRA_K5; K6 (n=96) keeps TP4 shapes off NAX_ULTRA_K5 while
-        // TP2 `1280 -> 16384` resolves via default-ON `NAX_ULTRA_K6_WIDE`.
-        for ([_]c_int{ 48, 64 }) |other_n| {
-            try t.expect(rowsGeometry(1280, 8192, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
-            try t.expect(rowsGeometry(1280, 16384, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
-            try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, other_n, exact_wide, p, null, null, .{}).kph);
-        }
-        try t.expect(rowsGeometry(1280, 8192, 4, 1, 96, exact_wide, p, null, null, .{}).nsplit > 1);
-        try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, 96, exact_wide, p, null, null, .{}).kph);
+        // K3 (n=48) stays off NAX_ULTRA_K4/K5/K6 TP2/TP4 shapes.
+        try t.expectEqual(@as(c_int, 1), rowsGeometry(1280, 8192, 4, 1, 48, exact_wide, p, null, null, .{}).kph);
+        try t.expectEqual(@as(c_int, 1), rowsGeometry(1280, 16384, 4, 1, 48, exact_wide, p, null, null, .{}).kph);
+        try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, 48, exact_wide, p, null, null, .{}).kph);
         const tp2_k6_qb = rowsGeometry(1280, 16384, 4, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(tp2_k6_qb.nax and tp2_k6_qb.kph == 4 and tp2_k6_qb.nsplit == 1 and rowsFolds(tp2_k6_qb));
-        for ([_]c_int{ 48, 64 }) |other_n| {
-            for (hy4_k5_cases) |c| {
-                const go = rowsGeometry(c.in, c.out, 4, 1, other_n, exact_wide, p, null, null, .{});
-                try t.expect(go.nax and go.kph == 1 and go.nsplit > 1);
-            }
-        }
-        // Hy4 3072<->1536 stay off NAX_ULTRA_K5 (avoid Wave-5 c4/c8 over-split regression).
-        for ([_][2]c_int{ .{ 3072, 1536 }, .{ 1536, 3072 } }) |sh| {
-            const gs = rowsGeometry(sh[0], sh[1], 4, 1, 80, exact_wide, p, null, null, .{});
-            try t.expect(gs.nax and gs.kph == 1);
-        }
-        // Non-Ultra NAX (M5 Max g17s) and non-NAX Class.d (M2 Ultra g15d) stay off NAX_ULTRA_K5.
+        // Non-Ultra NAX (M5 Max g17s) and non-NAX Class.d (M2 Ultra g15d) stay off NAX_ULTRA_K4/K5/K6.
         const max_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m5_max, null, null, .{});
         try t.expect(max_qb.nax and max_qb.kph == 1 and max_qb.nsplit > 1);
         const max_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m5_max, null, null, .{});
@@ -1880,6 +2129,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const prof_m2_ultra = device.Profile.from("applegpu_g15d", ok_os, false);
         try t.expect(!rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
         try t.expect(!rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
+        try t.expect(!rowsGeometry(16384, 3072, 4, 1, 64, exact_wide, prof_m2_ultra, null, null, .{}).nax);
     }
 
     // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while
@@ -1892,9 +2142,11 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 8), exactRowsMax(p, .{}));
         try t.expectEqual(@as(c_int, 8), rowsMax(.{ .exact = true }, p, .{}));
-        // Untuned trunk shapes at rows <= 8 stay on the generic scalar fallback (!smat, tgrp=2, kph=4).
+        // Tuned 5120-hidden trunk shapes at rows <= 8 use SIMD_SCALAR_TUNED; untuned shapes stay on generic fallback.
         const g4 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
-        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 2 and g4.kph == 4);
+        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 4 and g4.kph == 2 and g4.nsplit == 10);
+        const g4_u = rowsGeometry(5120, 1536, 4, 1, 80, exact_wide, p, true, null, .{});
+        try t.expect(!g4_u.nax and !g4_u.smat and g4_u.tgrp == 2 and g4_u.kph == 4);
         const g_lm8 = rowsGeometry(2560, 248320, 8, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(!g_lm8.nax and !g_lm8.smat and g_lm8.tgrp == 4 and g_lm8.kph == 2 and g_lm8.nsplit == 1 and rowsFolds(g_lm8));
         // Trunk & lm_head shapes at rows 9..16 engage ROWS_SMAT (`tgrp = 4, kph = 1`).
@@ -2429,9 +2681,9 @@ test "exl3 policy: NAX_K32 KPH=2 trunk shapes pin 4KB CHUNK=128 on k_slice<=2048
     try t.expect(wqb_max.nax and wqb_max.kph == 2 and wqb_max.nsplit == 1 and wqb_max.chunk == 128 and wqb_max.unr == 2);
     const woa_max = rowsGeometry(4096, 1024, 8, 8, 80, mode, prof_m5_max, null, null, .{});
     try t.expect(woa_max.nax and woa_max.kph == 2 and woa_max.nsplit == 8 and woa_max.chunk == 128 and woa_max.unr == 2);
-    // M5 Ultra: wq_b_k5 (1280->32768) uses 2:1 with CHUNK=128, while wo_a_k5 stays 4:2 (not 2:4) with CHUNK=256.
+    // M5 Ultra: wq_b_k5 (1280->32768) uses 2:2 with CHUNK=128, while wo_a_k5 stays 4:2 (not 2:4) with CHUNK=512.
     const wqb_ult = rowsGeometry(1280, 32768, 8, 1, 80, mode, prof_m5_ultra, null, null, .{});
-    try t.expect(wqb_ult.nax and wqb_ult.kph == 2 and wqb_ult.nsplit == 1 and wqb_ult.chunk == 128);
+    try t.expect(wqb_ult.nax and wqb_ult.kph == 2 and wqb_ult.nsplit == 2 and wqb_ult.chunk == 128);
     const woa_ult = rowsGeometry(4096, 1024, 8, 8, 80, mode, prof_m5_ultra, null, null, .{});
     try t.expect(woa_ult.nax and woa_ult.kph == 4 and woa_ult.nsplit == 2 and woa_ult.chunk == 512);
     // Above 8 rows (ROW_CAP=16) or when k_slice > 2048 (lm_head 5120->129280), CHUNK stays at rowsChunk (> 128).
@@ -2476,7 +2728,7 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
     try t.expect(!preferM16F16Kpar(.d, false, true, 1024, 384, 6, null));
     try t.expect(!preferM16F16Kpar(.d, true, true, 1024, 384, 6, false));
 
-    // Non-Ultra (M5 Max), non-NAX (M4 Max), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
+    // Non-Ultra NAX (M5 Max), non-NAX rows=1 (M4 Max ONE_ROW 128t), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
     for ([_]DecodePolicy{
         decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_max, true, .{}),
         decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m4_max, true, .{}),
@@ -2488,6 +2740,63 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
         try t.expectEqual(@as(u32, 2), p.pair_nsplit);
         try t.expectEqual(@as(u32, 4), p.pair_sgs);
         try t.expectEqual(@as(u32, 4), p.down_sgs);
+    }
+    // Non-NAX Pro/Max/Ultra wide tile-major DS4.1:
+    // - exact routed (routed_nax_off=true): 1..8 stays bit-exact (NSPLIT=2, !shared_smat, 4/4); 9..16 runs shared_smat (NSPLIT=1, 8/4).
+    // - non-exact (routed_nax_off=false): 2..3 SHARED_ROWS (NSPLIT=1, 4/4), 4..16 shared_smat (NSPLIT=1, 8/4).
+    // Explicit override wins and base .g stays legacy.
+    {
+        const prev_sm = sharedSmatMinRowsOverridePtr().*;
+        sharedSmatMinRowsOverridePtr().* = null;
+        defer sharedSmatMinRowsOverridePtr().* = prev_sm;
+
+        for ([_]c_int{ 2, 3, 4, 8 }) |r| {
+            const p_ex = decodePolicy(.ungated_fused, g_ds41, r, r * 6, prof_m4_max, true, .{ .routed_nax_off = true });
+            try t.expect(!p_ex.shared_smat);
+            try t.expectEqual(@as(u32, 2), p_ex.pair_nsplit);
+            try t.expectEqual(@as(u32, 4), p_ex.pair_sgs);
+            try t.expectEqual(@as(u32, 4), p_ex.down_sgs);
+        }
+        const p_ex_r9 = decodePolicy(.ungated_fused, g_ds41, 9, 54, prof_m4_max, true, .{ .routed_nax_off = true });
+        try t.expect(p_ex_r9.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_ex_r9.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_ex_r9.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_ex_r9.down_sgs);
+
+        const p_m4_r2 = decodePolicy(.ungated_fused, g_ds41, 2, 12, prof_m4_max, true, .{});
+        try t.expect(!p_m4_r2.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r2.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_r2.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r2.down_sgs);
+
+        const p_m4_r3 = decodePolicy(.ungated_fused, g_ds41, 3, 18, prof_m4_max, true, .{});
+        try t.expect(!p_m4_r3.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r3.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_r3.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r3.down_sgs);
+
+        const p_m4_r4 = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{});
+        try t.expect(p_m4_r4.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r4.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_m4_r4.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r4.down_sgs);
+
+        sharedSmatMinRowsOverridePtr().* = 4;
+        const p_ex_ov = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{ .routed_nax_off = true });
+        try t.expect(p_ex_ov.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_ex_ov.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_ex_ov.pair_sgs);
+        sharedSmatMinRowsOverridePtr().* = 9;
+        const p_m4_optout = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{});
+        try t.expect(!p_m4_optout.shared_smat);
+        sharedSmatMinRowsOverridePtr().* = null;
+
+        const prof_m4_base = device.Profile.from("applegpu_g16g", ok_os, false);
+        const p_m4_base = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_base, true, .{});
+        try t.expect(!p_m4_base.shared_smat);
+        try t.expectEqual(@as(u32, 2), p_m4_base.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_base.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_base.down_sgs);
     }
 
     // Overrides allow zero-rebuild A/B sweeps across {4, 6, 8, 16} and {1, 2}, rejecting indivisible k_tiles cleanly.
@@ -2570,28 +2879,32 @@ test "exl3 policy: non-NAX 1536x1536 wide-SGS NSG=8, rows=1 prepared, and g2 win
     }
 }
 
-test "exl3 policy: Class.d NAX routes wide kph=4 dense trunk rows==1 to scalar SIMD while keeping rows>=2 and narrow shapes on NAX" {
+test "exl3 policy: Class.d NAX routes wide 3072-hidden dense trunk rows==1 to scalar SIMD while keeping rows>=2 and narrow shapes on tuned NAX" {
     const t = std.testing;
     const exact_wide: RowsMode = .{ .exact = true, .wide = true };
 
     for ([_]c_int{ 80, 96 }) |rate_n| {
-        for (NAX_ULTRA_K6) |entry| {
-            // Class.d NAX at rows == 1: routes the 7 wide kph=4 trunk shapes to scalar SIMD (`rows_thru_counted_1_1_4`).
-            const g1 = rowsGeometry(entry.in_dim, entry.out_dim, 1, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
+        const table: []const NaxTuned = if (rate_n == 80) &NAX_ULTRA_K5 else &NAX_ULTRA_K6;
+        for (NAX_ULTRA_SCALAR_R1) |sh| {
+            const want = for (table) |e| {
+                if (e.in_dim == sh.in_dim and e.out_dim == sh.out_dim and e.groups == 1) break e;
+            } else unreachable;
+            // Class.d NAX at rows == 1: routes wide Hy4 trunk shapes to scalar SIMD (`rows_thru_counted_1_1_4`).
+            const g1 = rowsGeometry(sh.in_dim, sh.out_dim, 1, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
             try t.expect(!g1.nax and !g1.smat and g1.tgrp == 1 and g1.kph == 4);
             // Explicit nax_force = true still overrides policy.
-            const g1_force = rowsGeometry(entry.in_dim, entry.out_dim, 1, 1, rate_n, exact_wide, prof_m5_ultra, true, null, .{});
-            try t.expect(g1_force.nax and !g1_force.smat and g1_force.kph == entry.kph and g1_force.nsplit == entry.nsplit);
-            // rows >= 2 stays on rows_nax (`NAX_ULTRA_K5`/`NAX_ULTRA_K6` kph=4).
+            const g1_force = rowsGeometry(sh.in_dim, sh.out_dim, 1, 1, rate_n, exact_wide, prof_m5_ultra, true, null, .{});
+            try t.expect(g1_force.nax and !g1_force.smat and g1_force.kph == want.kph and g1_force.nsplit == want.nsplit);
+            // rows >= 2 stays on rows_nax (`NAX_ULTRA_K5`/`NAX_ULTRA_K6`).
             for ([_]c_int{ 2, 3, 4, 8, 16 }) |r| {
-                const gr = rowsGeometry(entry.in_dim, entry.out_dim, r, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
-                try t.expect(gr.nax and !gr.smat and gr.kph == entry.kph and gr.nsplit == entry.nsplit);
+                const gr = rowsGeometry(sh.in_dim, sh.out_dim, r, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
+                try t.expect(gr.nax and !gr.smat and gr.kph == want.kph and gr.nsplit == want.nsplit);
             }
             // Non-Ultra NAX (M5 Max) stays on rows_nax at rows == 1.
-            const g1_max = rowsGeometry(entry.in_dim, entry.out_dim, 1, 1, rate_n, exact_wide, prof_m5_max, null, null, .{});
+            const g1_max = rowsGeometry(sh.in_dim, sh.out_dim, 1, 1, rate_n, exact_wide, prof_m5_max, null, null, .{});
             try t.expect(g1_max.nax and !g1_max.smat);
             // groups > 1 stays on rows_nax at rows == 1.
-            const g1_grp2 = rowsGeometry(entry.in_dim, entry.out_dim, 1, 2, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
+            const g1_grp2 = rowsGeometry(sh.in_dim, sh.out_dim, 1, 2, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
             try t.expect(g1_grp2.nax and !g1_grp2.smat);
         }
     }
@@ -2602,45 +2915,55 @@ test "exl3 policy: Class.d NAX routes wide kph=4 dense trunk rows==1 to scalar S
         try t.expect(g1.nax and !g1.smat);
     }
 
-    // Narrow 3072/1536 trunk shapes (`out_dim <= 6144`) also route to scalar SIMD at `rows == 1` on Class.d NAX
-    // and return to `rows_nax` for `rows >= 2`, on non-Ultra NAX, and on `groups > 1`.
-    const narrow_hy4_r1 = [_]struct { in: c_int, out: c_int }{
-        .{ .in = 3072, .out = 1536 },
-        .{ .in = 1536, .out = 3072 },
-        .{ .in = 3072, .out = 3072 },
-        .{ .in = 3072, .out = 4608 },
-        .{ .in = 3072, .out = 6144 },
+    // Narrow Hy4 trunk shapes and non-scalar wide shapes (`8192->3072`, `1024->16384`) stay on tuned
+    // `rows_nax` at `rows == 1` (and `rows >= 2`) on Class.d NAX across K5 and K6.
+    const hy4_nax_r1 = [_]struct { in: c_int, out: c_int, k5_kph: c_int, k5_nsplit: c_int, k6_kph: c_int, k6_nsplit: c_int }{
+        .{ .in = 8192, .out = 3072, .k5_kph = 2, .k5_nsplit = 8, .k6_kph = 4, .k6_nsplit = 16 },
+        .{ .in = 1024, .out = 16384, .k5_kph = 4, .k5_nsplit = 1, .k6_kph = 4, .k6_nsplit = 1 },
+        .{ .in = 3072, .out = 1536, .k5_kph = 2, .k5_nsplit = 12, .k6_kph = 2, .k6_nsplit = 12 },
+        .{ .in = 1536, .out = 3072, .k5_kph = 2, .k5_nsplit = 6, .k6_kph = 2, .k6_nsplit = 6 },
+        .{ .in = 3072, .out = 1024, .k5_kph = 4, .k5_nsplit = 12, .k6_kph = 4, .k6_nsplit = 6 },
+        .{ .in = 1024, .out = 8192, .k5_kph = 4, .k5_nsplit = 2, .k6_kph = 4, .k6_nsplit = 2 },
     };
-    for ([_]c_int{ 80, 96 }) |rate_n| {
-        for (narrow_hy4_r1) |sh| {
-            const g1 = rowsGeometry(sh.in, sh.out, 1, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
-            try t.expect(!g1.nax and !g1.smat and g1.tgrp == 1 and g1.kph == 4);
-            const g2 = rowsGeometry(sh.in, sh.out, 2, 1, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
-            try t.expect(g2.nax and !g2.smat);
-            const g1_max = rowsGeometry(sh.in, sh.out, 1, 1, rate_n, exact_wide, prof_m5_max, null, null, .{});
-            try t.expect(g1_max.nax and !g1_max.smat);
+    for (hy4_nax_r1) |sh| {
+        for ([_]c_int{ 1, 2, 4, 8, 16 }) |r| {
+            const g5 = rowsGeometry(sh.in, sh.out, r, 1, 80, exact_wide, prof_m5_ultra, null, null, .{});
+            try t.expect(g5.nax and !g5.smat and g5.kph == sh.k5_kph and g5.nsplit == sh.k5_nsplit and g5.unr == 2);
+            const g6 = rowsGeometry(sh.in, sh.out, r, 1, 96, exact_wide, prof_m5_ultra, null, null, .{});
+            try t.expect(g6.nax and !g6.smat and g6.kph == sh.k6_kph and g6.nsplit == sh.k6_nsplit and g6.unr == 2);
         }
+        const g1_max = rowsGeometry(sh.in, sh.out, 1, 1, 80, exact_wide, prof_m5_max, null, null, .{});
+        try t.expect(g1_max.nax and !g1_max.smat and g1_max.kph == 1);
     }
 
-    // All other hidden-dim families stay untouched on NAX at rows == 1.
+    // All other hidden-dim families (including every DS4.1 TP1/TP2/TP4 & Aux/MTP shape) stay untouched on NAX at rows == 1.
     const untouched_r1 = [_]struct { in: c_int, out: c_int, groups: c_int }{
-        // 5120-hidden family (including TP2/TP4 NAX_ULTRA_K5)
+        // 5120-hidden family (TP1/TP2/TP4 + Aux/MTP)
         .{ .in = 5120, .out = 1792, .groups = 1 },
         .{ .in = 1280, .out = 32768, .groups = 1 },
         .{ .in = 1280, .out = 8192, .groups = 1 },
         .{ .in = 1280, .out = 16384, .groups = 1 },
         .{ .in = 4096, .out = 1024, .groups = 8 },
+        .{ .in = 4096, .out = 1024, .groups = 4 },
+        .{ .in = 4096, .out = 1024, .groups = 2 },
         .{ .in = 4096, .out = 5120, .groups = 1 },
         .{ .in = 2048, .out = 5120, .groups = 1 },
         .{ .in = 8192, .out = 5120, .groups = 1 },
         .{ .in = 6144, .out = 25600, .groups = 1 },
+        .{ .in = 5120, .out = 2304, .groups = 1 },
+        .{ .in = 5120, .out = 1024, .groups = 1 },
+        .{ .in = 1280, .out = 4096, .groups = 1 },
+        .{ .in = 512, .out = 128, .groups = 1 },
+        .{ .in = 15360, .out = 5120, .groups = 1 },
+        .{ .in = 2304, .out = 5120, .groups = 1 },
+        .{ .in = 5120, .out = 4608, .groups = 1 },
         // 2048/2560-hidden families
         .{ .in = 2048, .out = 12288, .groups = 1 },
         .{ .in = 2048, .out = 640, .groups = 1 },
         .{ .in = 2560, .out = 16384, .groups = 1 },
         .{ .in = 2560, .out = 640, .groups = 1 },
     };
-    for ([_]c_int{ 80, 96 }) |rate_n| {
+    for ([_]c_int{ 64, 80, 96 }) |rate_n| {
         for (untouched_r1) |sh| {
             const g1 = rowsGeometry(sh.in, sh.out, 1, sh.groups, rate_n, exact_wide, prof_m5_ultra, null, null, .{});
             try t.expect(g1.nax and !g1.smat);
@@ -2812,32 +3135,42 @@ test "exl3 policy: default-ON M5 Ultra K6 5120-hidden TP2 trunk and lm_head over
     }
     const lm_def = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
     try t.expectEqual(@as(c_int, 2), lm_def.kph);
-    try t.expectEqual(@as(c_int, 1), lm_def.nsplit);
-    try t.expect(rowsFolds(lm_def));
+    try t.expectEqual(@as(c_int, 2), lm_def.nsplit);
+    try t.expect(!rowsFolds(lm_def));
     const qb_def = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
     try t.expectEqual(@as(c_int, 4), qb_def.kph);
     try t.expectEqual(@as(c_int, 1), qb_def.nsplit);
     try t.expect(rowsFolds(qb_def));
+    const qb1_def = rowsGeometry(1280, 32768, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), qb1_def.kph);
+    try t.expectEqual(@as(c_int, 2), qb1_def.nsplit);
     const in_def = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 2), in_def.kph);
-    try t.expectEqual(@as(c_int, 20), in_def.nsplit);
-    try t.expectEqual(@as(c_int, 256), in_def.chunk);
+    try t.expectEqual(@as(c_int, 4), in_def.kph);
+    try t.expectEqual(@as(c_int, 10), in_def.nsplit);
+    try t.expectEqual(@as(c_int, 512), in_def.chunk);
     const woa_def = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
     try t.expectEqual(@as(c_int, 4), woa_def.kph);
     try t.expectEqual(@as(c_int, 4), woa_def.nsplit);
     const wob_def = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 2), wob_def.kph);
+    try t.expectEqual(@as(c_int, 4), wob_def.kph);
     try t.expectEqual(@as(c_int, 8), wob_def.nsplit);
-    try t.expectEqual(@as(c_int, 128), wob_def.chunk);
-    // Single-chunk 4 KiB staging (`rows * k_slice <= 2048`) eliminates multi-chunk serial prep at rows=1..4 on wo_b (`k_slice=512`) and rows=1..8 on in_shared (`k_slice=256`).
-    for ([_]c_int{ 1, 2, 3, 4 }) |r| {
+    try t.expectEqual(@as(c_int, 512), wob_def.chunk);
+    const qb4_def = rowsGeometry(1280, 8192, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), qb4_def.kph);
+    try t.expectEqual(@as(c_int, 5), qb4_def.nsplit);
+    const woa4_def = rowsGeometry(4096, 1024, 5, 2, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), woa4_def.kph);
+    try t.expectEqual(@as(c_int, 4), woa4_def.nsplit);
+    const wob4_def = rowsGeometry(2048, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), wob4_def.kph);
+    try t.expectEqual(@as(c_int, 8), wob4_def.nsplit);
+    // Single-chunk staging (`k_slice = 512`) holds across rows=1..8 for kph=4 wo_b and in_shared.
+    for ([_]c_int{ 1, 2, 4, 8 }) |r| {
         const g_wb = rowsGeometry(4096, 5120, r, 1, 96, mode, prof_m5_ultra, null, null, .{});
         try t.expectEqual(@as(c_int, 512), g_wb.chunk);
         try t.expectEqual(@as(c_int, 2), g_wb.unr);
-    }
-    for ([_]c_int{ 1, 4, 8 }) |r| {
         const g_in = rowsGeometry(5120, 1792, r, 1, 96, mode, prof_m5_ultra, null, null, .{});
-        try t.expectEqual(@as(c_int, 256), g_in.chunk);
+        try t.expectEqual(@as(c_int, 512), g_in.chunk);
         try t.expectEqual(@as(c_int, 2), g_in.unr);
     }
 
@@ -2861,15 +3194,21 @@ test "exl3 policy: default-ON M5 Ultra K6 5120-hidden TP2 trunk and lm_head over
         const qb_off = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
         try t.expectEqual(@as(c_int, 1), qb_off.kph);
         try t.expectEqual(@as(c_int, 5), qb_off.nsplit);
+        const qb1_off = rowsGeometry(1280, 32768, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 2), qb1_off.kph);
+        try t.expectEqual(@as(c_int, 2), qb1_off.nsplit);
         const in_off = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
         try t.expectEqual(@as(c_int, 4), in_off.kph);
-        try t.expectEqual(@as(c_int, 5), in_off.nsplit);
+        try t.expectEqual(@as(c_int, 10), in_off.nsplit);
         const woa_off = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
         try t.expectEqual(@as(c_int, 1), woa_off.kph);
         try t.expectEqual(@as(c_int, 16), woa_off.nsplit);
         const wob_off = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
         try t.expectEqual(@as(c_int, 1), wob_off.kph);
         try t.expectEqual(@as(c_int, 8), wob_off.nsplit);
+        const qb4_off = rowsGeometry(1280, 8192, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 1), qb4_off.kph);
+        try t.expectEqual(@as(c_int, 5), qb4_off.nsplit);
     }
 
     // Umbrella opt-out SUSHI_M5U_KERNEL_OPT=0 disables K6 trunk, and explicit K6_TRUNK=1 overrides it.
@@ -2879,7 +3218,7 @@ test "exl3 policy: default-ON M5 Ultra K6 5120-hidden TP2 trunk and lm_head over
     try t.expectEqual(@as(c_int, 10), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
     _ = env.setenv(k6_env, "1", 1);
     try t.expect(m5uK6TrunkOn());
-    try t.expectEqual(@as(c_int, 1), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
+    try t.expectEqual(@as(c_int, 2), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
 
     // Explicit K6_TRUNK=0 still overrides umbrella SUSHI_M5U_KERNEL_OPT=1.
     _ = env.setenv(opt_env, "1", 1);

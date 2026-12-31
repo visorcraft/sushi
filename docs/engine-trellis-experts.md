@@ -15,7 +15,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 | `src/expert_store.zig` | Expert layout detection from packed shapes (`.quantized_split` vs `.trellis_k4`); affine `(bits, group_size)` solved from geometry (`src/expert_quant.zig` re-exports) |
 | `src/device.zig` | Module `sushi_device`: GPU family/generation detection and silicon class (`Class`, `Profile`, `.matrix_g17`), imported by `sushi_trellis` |
 | `src/trellis/root.zig`, `client.zig`, `types.zig`, `sigs.zig`, `call.zig`, `exports.zig` | `sushi_trellis` API (`parseExpertQuant`, `parseQuantBlock`, `moe*`, `dropHostArrays`) and zero-impl `-Dunits=true` C-ABI client/export seam (`trellis.o`) |
-| `src/trellis/sources/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
+| `src/trellis/sources/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K4`/`K5`/`K6`/`K6_WIDE`, `NAX_ULTRA_SCALAR_R1`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
 | `src/trellis/pack.zig` | Std-only Trellis/STQ pack index helpers: tensor keys (`TRELLIS_PREFIXES`), bank completeness, tile order, `LayerGroups`, `groupedLayerSpans` |
 | `src/trellis/layout.zig` | Rate-group constants (`max_groups = 32`, `pad_prefix = "__pad__."`, `page = 16384`), `Name`, `Layout`, `tileMajor` / `tileMajorInverse` |
 | `src/trellis/sources/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `pair1-w18-v3`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
@@ -62,10 +62,16 @@ Key policy constants and rules:
   generations (excluding `_snax`/`_smat`).
 - **Shared NAX / SMAT:** `.ungated_fused` requires `isWidePreparedGeometry` (`hidden == 5120`, `inter >= 512`,
   `inter % 128 == 0`, guarding TP4 `576` and sub-512 slices). `sharedNaxActive` runs `1..16` rows on `.matrix_g17`;
-  non-NAX uses `sharedSmatActive` at `9..16` rows. On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and
-  `isWideSgsGeometry` (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
+  non-NAX uses `sharedSmatActiveFor` (`9..16` rows under `dspark_exact=true`, or `4..16` under non-exact
+  `SUSHI_DSV41_DSPARK_EXACT=0` / explicit `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS` on `Class.s/.c/.d` + `tile_major` +
+  `isWideSgsGeometry`). On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and `isWideSgsGeometry`
+  (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
   `pair_nsplit = 1`, `down_sgs = 6`; `NSG in {4, 6, 8, 16}` with barrier-free Part-B `sg >= 4u` guard); `group = 4`
-  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`, and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
+  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`. On non-NAX `Class.s/.c/.d` + `tile_major` +
+  `isWideSgsGeometry`, exact `1..8` stays bit-exact (`NSG = 4, NSPLIT = 2`) while `shared_smat` (`rows >= 9` default,
+  or `rows >= 4` when non-exact/overridden) runs `NSPLIT = 1, pair_sgs = 8, down_sgs = 4` (`group <= 2`), and non-exact
+  `rows == 2..3` uses non-SMAT `SHARED_ROWS` (`NSPLIT = 1, NSG = 4/4`); base `Class.g` and narrower shapes remain on
+  `NSG = 4`, `NSPLIT = 2`.
 - **Sorted NAX redirect (`routedNaxPrefillOn` / `routedNaxI8PrefillOn`):**
   - BF16 NAX (`routedNaxPrefillOn`): `rows >= 9` (`9..16` for `.ungated_fused`, `9..192` for `.none`),
     `nslots >= 96`, 128-aligned `(hidden, inter)`, `1..512` experts, no exactness overrides. On `Class.d` (M5 Ultra)
@@ -78,9 +84,10 @@ Key policy constants and rules:
   - `Class.d` (M5 Ultra) and `nslots > 16 * E`: `.bm64_bn64_4sg` (tile-major) or `.bm64_bn32` (pack order).
   - Non-`Class.d` (e.g. M5 Max `Class.s`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
     `> 24 * E` -> `.bm64_bn64_8sg` (8 SGs, 16 KiB TG).
-- **Dense-rows tables:** `NAX_TUNED`, `NAX_ULTRA_K5`, `NAX_ULTRA_K6`, `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` hold
-  per-shape `(kph, nsplit)` pairs; shared-expert shapes stay off `NAX_TUNED`/`SIMD_TUNED` so `shared_trellis` receives
-  `kph == 1` and `nsplit >= 2`.
+- **Dense-rows tables:** `NAX_TUNED`, `NAX_ULTRA_K4`, `NAX_ULTRA_K5`, `NAX_ULTRA_K6`, `NAX_ULTRA_K6_WIDE`,
+  `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` (including non-NAX Qwen4 and 5120-hidden DSv4.1 trunk shapes) hold per-shape `(kph, nsplit)` pairs; `NAX_ULTRA_SCALAR_R1` explicitly lists
+  wide 3072-hidden shapes routed to scalar SIMD at `rows == 1` on `Class.d`; shared-expert shapes stay off
+  `NAX_TUNED`/`SIMD_TUNED` so `shared_trellis` receives `kph == 1` and `nsplit >= 2`.
 
 ## Format as the engine sees it
 
@@ -251,7 +258,7 @@ Key policy constants and rules:
     non-NAX.
 - **Split policy:** fallback splits `in_dim` into `<= 512` chunks over `>= 320` threadgroups plus one finish dispatch;
   wide outputs (`out_dim / 128 * groups >= 1024`, e.g. `lm_head`) fold finish (`nsplit = 1`). Tuned shapes use
-  `NAX_TUNED` / `NAX_ULTRA_K5` / `NAX_ULTRA_K6` / `SIMD_TUNED` / `SIMD_SCALAR_TUNED`.
+  `NAX_TUNED` / `NAX_ULTRA_K4` / `NAX_ULTRA_K5` / `NAX_ULTRA_K6` / `NAX_ULTRA_K6_WIDE` / `SIMD_TUNED` / `SIMD_SCALAR_TUNED`.
 - <a id="nax-rows-walk"></a>**NAX rows walk:** unrolls 2 k-tiles ahead (`unr = 2`), uses 32-bit funnels (`r32`,
   `nax_win2` for `n = 62..102` except `64`), and shared-word loads at `n96` (`sw`: 4 words once for 4 windows instead
   of 6). Cooler's non-folded single-partition NAX kernel writes aligned `float4` partials in 128-column tiles without

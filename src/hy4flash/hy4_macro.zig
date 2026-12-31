@@ -67,15 +67,15 @@ pub const Footprint = struct {
 /// - `fixed`: one spare `[W, hc_mult, dim] f32` ping-pong stream ring (`64 KiB/tok` for H=4096, `48 KiB/tok` for H=3072)
 /// - `per_chunk`: stream `[W, hc_mult, dim] f32` + FFN input `x [W, dim] f32` + `post [W, hc_mult] f32` +
 ///   router `picks [W, top_k] u32` + `weights [W, top_k] f32` + optional disk Engram prefetch UMA staging
-pub fn bufferFootprintWithEngram(base_step: usize, dim: u64, hc_mult: u64, top_k: u64, engram_mods: u64, engram_cols: u64, engram_head_dim: u64) Footprint {
+pub fn bufferFootprintWithEngram(base_step: usize, dim: u64, hc_mult: u64, top_k: u64, engram_mods: u64, engram_cols: u64, engram_row_bytes: u64) Footprint {
     const step: u64 = @intCast(base_step);
     const stream = macro_prefill.poolBytes(step *| hc_mult *| dim *| 4);
     const x_buf = macro_prefill.poolBytes(step *| dim *| 4);
     const post_buf = macro_prefill.poolBytes(step *| hc_mult *| 4);
     const picks_buf = macro_prefill.poolBytes(step *| top_k *| 4);
     const weights_buf = macro_prefill.poolBytes(step *| top_k *| 4);
-    // Disk Engram prefetch holds int8 row payloads + f16 scales + u32 hash ids per module/col on UMA.
-    const engram_staging = step *| engram_mods *| engram_cols *| (engram_head_dim +| 8);
+    // Disk Engram prefetch holds row payload bytes (including inline scale) + u32 hash ids per module/col on UMA.
+    const engram_staging = step *| engram_mods *| engram_cols *| (engram_row_bytes +| 8);
     return .{
         .fixed = stream,
         .per_chunk = stream +| x_buf +| post_buf +| picks_buf +| weights_buf +| engram_staging,
@@ -94,9 +94,9 @@ pub fn bufferFootprintWave(
     top_k: u64,
     engram_mods: u64,
     engram_cols: u64,
-    engram_head_dim: u64,
+    engram_row_bytes: u64,
 ) Footprint {
-    const base = bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, engram_mods, engram_cols, engram_head_dim);
+    const base = bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, engram_mods, engram_cols, engram_row_bytes);
     const step: u64 = @intCast(base_step);
     const acc_buf = macro_prefill.poolBytes(step *| moe_inter *| 4);
     const lat_buf = macro_prefill.poolBytes(step *| moe_inter *| lat_elem_bytes);
@@ -310,17 +310,19 @@ pub fn chunkMaxFor(xfm: *const Trunk, ctx: *const ForwardCtx, base_step: usize) 
     if (cap_k < 2) return base_step;
     const c = &m.config;
     var has_disk_engram = false;
-    for (m.engram_store) |*es| if (es.disk != null) {
+    var e_row_bytes: u64 = 0;
+    for (m.engram_store) |*es| if (es.disk) |d| {
         has_disk_engram = true;
-        break;
+        e_row_bytes = @max(e_row_bytes, @as(u64, d.w_row) +| @as(u64, d.sdim));
     };
+    if (e_row_bytes == 0) e_row_bytes = c.engram.rowBytes();
     const e_mods: u64 = if (has_disk_engram) if (m.hash) |h| h.n_layers else 0 else 0;
     const e_cols: u64 = if (has_disk_engram) if (m.hash) |h| h.cols() else 0 else 0;
     const fp = if (eng.geometry.union_within_cache) blk: {
         const lat_dt = uniformLatentDtype(m, eng) orelse return base_step;
         const lat_eb: u64 = if (lat_dt == .bfloat16) 2 else 4;
-        break :blk bufferFootprintWave(base_step, c.dim, c.hc_mult, c.moe_inter, lat_eb, c.top_k, e_mods, e_cols, c.engram.head_dim);
-    } else bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, c.engram.head_dim);
+        break :blk bufferFootprintWave(base_step, c.dim, c.hc_mult, c.moe_inter, lat_eb, c.top_k, e_mods, e_cols, e_row_bytes);
+    } else bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, e_row_bytes);
     const hr = macro_prefill.availHeadroom(&xfm.config, .{
         .live_host_bytes = m.liveEngramHostBytes(),
         .stamped_host_bytes = xfm.config.engram_host_bytes,
@@ -672,6 +674,7 @@ const Hy4Hooks = struct {
         if (!st.committed) {
             st.m.dropAhead();
             st.m.reset();
+            st.ctx.cache.step = 0;
             st.p.host.releaseAliasLease() catch {};
         }
         _ = api.engine.setPassPhase(st.prev_pass_phase);
@@ -1082,13 +1085,17 @@ const Hy4Hooks = struct {
         try hy4_kv.appendHistory(m.kvEnv(), req_.kvMut(), st.ids_u32);
         req_.pos += st.ids_u32.len;
         st.ctx.cache.step = req_.pos;
-        st.committed = true;
 
         // Finalize interior checkpoints: install live RAM points (including `point_hidden`) and pack `SSMCheckpoint`s.
         // Mirror `prefix_controller.captureCheckpoint`: only keep zero-copy `row_store` views on `cap.points` when
         // `cap.to_ssd` and `ip.pos >= MIN_PERSIST_TOKENS` (so `prefill_job`'s `write_through_hook` consumes & releases
         // them before the next chunk); otherwise emit a released checkpoint so `row_store` stays sole under D97.
         if (st.n_interior > 0) {
+            const saved_points = if (capture) |cap| cap.points.items.len else 0;
+            errdefer if (capture) |cap| {
+                for (cap.points.items[saved_points..]) |*cp| cp.deinit(cap.allocator);
+                cap.points.shrinkRetainingCapacity(saved_points);
+            };
             const owned = core.widePhase();
             defer owned.end();
             for (st.interior[0..st.n_interior]) |*ip| {
@@ -1117,6 +1124,7 @@ const Hy4Hooks = struct {
             st.engine.finishForward(st.ids_u32.len);
             st.began_forward = false;
         }
+        st.committed = true;
     }
 };
 
@@ -1130,20 +1138,22 @@ pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     const p = m.plans orelse return error.Hy4ModelMissing;
     const width: usize = p.region_rows;
     if (width == 0 or width <= minTail() or ids.len <= width) return error.TensorShape;
+    const saved_points_len = if (ctx.macro_capture) |cap| cap.points.items.len else 0;
+    errdefer {
+        if (ctx.macro_capture) |cap| {
+            for (cap.points.items[saved_points_len..]) |*cp| cp.deinit(cap.allocator);
+            cap.points.shrinkRetainingCapacity(saved_points_len);
+        }
+        m.dropAhead();
+        m.reset();
+        ctx.cache.step = 0;
+        ctx.moe_seq_offset.* = 0;
+    }
     // Guard against any trailing sub-chunk `<= minTail()` falling below the wide NAX MoE path.
     const rem = ids.len % width;
     if (rem > 0 and rem <= minTail()) {
         const main_len = ids.len - rem;
         const saved_ahead = ctx.ahead_ids;
-        const saved_offset = ctx.moe_seq_offset.*;
-        const saved_step = ctx.cache.step;
-        var completed = false;
-        errdefer if (!completed) {
-            ctx.moe_seq_offset.* = saved_offset;
-            ctx.cache.step = saved_step;
-            m.dropAhead();
-            m.reset();
-        };
         ctx.ahead_ids = ids[main_len..];
         {
             defer ctx.ahead_ids = saved_ahead;
@@ -1184,7 +1194,6 @@ pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
             try cap.points.ensureUnusedCapacity(cap.allocator, 1);
             cap.points.appendAssumeCapacity(cp);
         };
-        completed = true;
         return;
     }
     return Driver.run(xfm, ctx, ids, width);
@@ -1232,10 +1241,10 @@ test "hy4 macro: bufferFootprint prices streams/wave rings via poolBytes and chu
     try testing.expectEqual(fp_rel.fixed + macro_prefill.poolBytes(4096 * 1536 * 4), fp_wave.fixed);
     try testing.expectEqual(fp_rel.per_chunk + macro_prefill.poolBytes(4096 * 1536 * 4) + macro_prefill.poolBytes(4096 * 1536 * 2), fp_wave.per_chunk);
 
-    // Disk Engram staging adds step * mods * cols * (head_dim + 8) per chunk.
-    const fp_eng = bufferFootprintWithEngram(4096, 3072, 4, 16, 4, 16, 96);
+    // Disk Engram staging adds step * mods * cols * (row_bytes + 8) per chunk.
+    const fp_eng = bufferFootprintWithEngram(4096, 3072, 4, 16, 4, 16, 98);
     try testing.expectEqual(fp_rel.fixed, fp_eng.fixed);
-    try testing.expectEqual(fp_rel.per_chunk + 4096 * 4 * 16 * (96 + 8), fp_eng.per_chunk);
+    try testing.expectEqual(fp_rel.per_chunk + 4096 * 4 * 16 * (98 + 8), fp_eng.per_chunk);
 
     // chunksWithin narrows cleanly as headroom tightens and preserves MAX_CHUNKS when ceiling == 0.
     const ceil = 64 * 1024 * mib;
@@ -2019,4 +2028,146 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         tested += 1;
     }
     try testing.expect(tested > 0);
+}
+
+test "hy4 macro: forward tail-split error unwind zeroes cache.step and moe_seq_offset to match reset req.pos" {
+    const kv_quant = @import("../kv_quant.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var m: Model = .{
+        .gpa = testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .embed = none,
+        .lm_head = none,
+        .final_norm = none,
+        .head_mix = .{ .fn_ = none, .base = none, .scale = none },
+        .quant = .{ .expert = .{ .codebook = .pair1, .window = .w16 } },
+    };
+    const kv = kv_quant.KVQuantConfig.symI8();
+    const width: usize = 128; // > minTail() (64)
+    var plans: hy4_plan.Plans = .{ .gpa = testing.allocator, .reach = 16384, .kv = kv, .region_rows = @intCast(width) };
+    m.plans = &plans;
+    m.own.kv = kv;
+    m.own.pos = 512;
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "hy_v4_flash" };
+    xfm.arch_state = .{};
+    xfm.imatrix = null;
+    xfm.expert_stream = null;
+    hy4_state.of(&xfm).model = &m;
+
+    var cache: trunk_mod.KVCache = undefined;
+    cache.config = kv;
+    cache.step = 512;
+    var offset: usize = 512;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &offset,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    var ids: [width + 1]i32 = @splat(1);
+    ids[0] = -1; // Fails in `runTailSolo` before any GPU call.
+    try @import("../test_expect.zig").expectError(error.InvalidHy4Input, forward(&xfm, &ctx, &ids));
+
+    try testing.expectEqual(@as(usize, 0), m.reqConst().pos);
+    try testing.expectEqual(m.reqConst().pos, cache.step);
+    try testing.expectEqual(m.reqConst().pos, offset);
+}
+
+test "hy4 macro: finishGroup rolls back cap.points and keeps committed false on pack OOM" {
+    const kv_quant = @import("../kv_quant.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var m: Model = .{
+        .gpa = testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .embed = none,
+        .lm_head = none,
+        .final_norm = none,
+        .head_mix = .{ .fn_ = none, .base = none, .scale = none },
+        .quant = .{ .expert = .{ .codebook = .pair1, .window = .w16 } },
+        .keep_hidden = false,
+        .serves_requests = false,
+    };
+    defer m.own.history.deinit(testing.allocator);
+    defer m.own.live_points.deinit(testing.allocator);
+    m.placeholder = try api.newData(&[_]u8{0}, &.{1}, .uint8);
+    defer {
+        if (m.placeholder) |ph| api.free(ph);
+        m.placeholder = null;
+    }
+    const kv = kv_quant.KVQuantConfig.symI8();
+    var plans: hy4_plan.Plans = .{ .gpa = testing.allocator, .reach = 16384, .kv = kv, .region_rows = 128 };
+    m.plans = &plans;
+    m.own.kv = kv;
+    m.own.pos = 0;
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "hy_v4_flash" };
+    xfm.arch_state = .{};
+    xfm.imatrix = null;
+    xfm.expert_stream = null;
+    hy4_state.of(&xfm).model = &m;
+
+    var eng: expert_stream.Engine = undefined;
+    eng.plan = std.mem.zeroes(@TypeOf(eng.plan));
+    eng.geometry = std.mem.zeroes(@TypeOf(eng.geometry));
+    eng.pending = @splat(null);
+
+    var cache: trunk_mod.KVCache = undefined;
+    cache.config = kv;
+    cache.step = 0;
+    var offset: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &offset,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    var st: Hy4Hooks.GroupState = .{
+        .xfm = &xfm,
+        .m = &m,
+        .p = &plans,
+        .engine = &eng,
+        .ctx = &ctx,
+        .width = 128,
+        .base_pos = 0,
+        .hc = @intCast(c.hc_mult),
+        .dim = @intCast(c.dim),
+        .moe_inter = @intCast(c.moe_inter),
+        .top_k = @intCast(c.top_k),
+        .n = 1,
+        .use_split_union = false,
+        .ids_u32 = try testing.allocator.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .n_interior = 2,
+        .began_forward = false,
+        .committed = false,
+    };
+    st.interior[0].pos = 2;
+    st.interior[1].pos = 4;
+
+    // Alloc 0: cp0.layers; Alloc 1: cap.points growth; Alloc 2: cp1.layers -> OOM.
+    var fail_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+    var cap: trunk_mod.MacroCapture = .{
+        .allocator = fail_alloc.allocator(),
+        .want_hidden = false,
+        .point_grid = 2,
+        .base = 0,
+        .to_ssd = false,
+    };
+    defer cap.points.deinit(fail_alloc.allocator());
+
+    try @import("../test_expect.zig").expectError(error.OutOfMemory, Hy4Hooks.finishGroup(&st, &cap));
+    try testing.expectEqual(@as(usize, 0), cap.points.items.len);
+    Hy4Hooks.endGroup(&st);
+
+    try testing.expect(!st.committed);
+    try testing.expectEqual(@as(usize, 0), m.reqConst().pos);
+    try testing.expectEqual(@as(usize, 0), cache.step);
 }

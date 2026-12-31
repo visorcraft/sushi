@@ -195,25 +195,49 @@ pub fn trimLenForRowHoldingBudget(budget: u64, limit: usize, list: []const SSMCh
     return null;
 }
 
-fn sliceRowHolderOntoLean(dst: *SSMCheckpoint, holder: *const SSMCheckpoint, stream: mlx.mlx_stream) !void {
+pub fn sliceRowHolderOntoLean(dst: *SSMCheckpoint, holder: *const SSMCheckpoint, stream: mlx.mlx_stream) !void {
     if (!dst.lean) return;
     if (dst.pos == 0 or dst.pos > holder.pos or dst.layers.len != holder.layers.len) return error.InvalidShape;
-    errdefer {
-        for (dst.layers, holder.layers) |*dl, hl| {
-            if (!isRowArray2dU8(hl.ssm_state)) continue;
-            if (dl.conv_state.ctx != null) _ = mlx.mlx_array_free(dl.conv_state);
-            if (dl.ssm_state.ctx != null) _ = mlx.mlx_array_free(dl.ssm_state);
-            dl.conv_state = mlx.mlx_array_new();
-            dl.ssm_state = mlx.mlx_array_new();
-            dl.initialized = false;
+    const StagedLayer = struct {
+        touched: bool = false,
+        has_conv: bool = false,
+        conv: mlx.mlx_array = .{ .ctx = null },
+        has_ssm: bool = false,
+        ssm: mlx.mlx_array = .{ .ctx = null },
+
+        fn deinitUnused(self: *@This()) void {
+            if (self.conv.ctx != null) {
+                _ = mlx.mlx_array_free(self.conv);
+                self.conv = .{ .ctx = null };
+            }
+            if (self.ssm.ctx != null) {
+                _ = mlx.mlx_array_free(self.ssm);
+                self.ssm = .{ .ctx = null };
+            }
         }
-        dst.lean = true;
+    };
+    var stack_buf: [128]StagedLayer = undefined;
+    const heap_staged: ?[]StagedLayer = if (dst.layers.len > stack_buf.len)
+        try std.heap.c_allocator.alloc(StagedLayer, dst.layers.len)
+    else
+        null;
+    defer if (heap_staged) |buf| std.heap.c_allocator.free(buf);
+    const staged: []StagedLayer = if (heap_staged) |buf| buf else stack_buf[0..dst.layers.len];
+    @memset(staged, .{});
+    errdefer {
+        for (staged) |*st| st.deinitUnused();
     }
-    for (dst.layers, holder.layers) |*dl, hl| {
+
+    for (dst.layers, holder.layers, staged) |_, hl, *st| {
         if (!isRowArray2dU8(hl.ssm_state)) continue;
-        inline for (.{ .{ &dl.conv_state, hl.conv_state }, .{ &dl.ssm_state, hl.ssm_state } }) |pair| {
-            const dst_arr = pair[0];
-            const src_arr = pair[1];
+        st.touched = true;
+        inline for (.{
+            .{ &st.has_conv, &st.conv, hl.conv_state },
+            .{ &st.has_ssm, &st.ssm, hl.ssm_state },
+        }) |spec| {
+            const has_flag = spec[0];
+            const dst_arr = spec[1];
+            const src_arr = spec[2];
             if (isRowArray2dU8(src_arr)) {
                 const shape = mlx.mlx_array_shape(src_arr);
                 const rows = slicedRowCount(@intCast(shape[0]), holder.pos, dst.pos);
@@ -223,8 +247,23 @@ fn sliceRowHolderOntoLean(dst: *SSMCheckpoint, holder: *const SSMCheckpoint, str
                     defer _ = mlx.mlx_array_free(view);
                     try mlx.check(mlx.mlx_slice(&view, src_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(rows), shape[1] }, 2, &[_]c_int{ 1, 1 }, 2, stream));
                     dst_arr.* = try ssm_cache.materializedOwnedCopy(stream, view);
+                    has_flag.* = true;
                 }
             }
+        }
+    }
+
+    for (dst.layers, staged) |*dl, *st| {
+        if (!st.touched) continue;
+        if (st.has_conv) {
+            if (dl.conv_state.ctx != null) _ = mlx.mlx_array_free(dl.conv_state);
+            dl.conv_state = st.conv;
+            st.conv = .{ .ctx = null };
+        }
+        if (st.has_ssm) {
+            if (dl.ssm_state.ctx != null) _ = mlx.mlx_array_free(dl.ssm_state);
+            dl.ssm_state = st.ssm;
+            st.ssm = .{ .ctx = null };
         }
         dl.initialized = dl.ssm_state.ctx != null;
     }
@@ -780,7 +819,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot_id: ?usize, live_shared_ids: []const u64) bool {
             const e = &self.entries.items[idx];
             if (!upFrontTakeEligible(self.ssd_first, slot_id != null, restoreMoveEnabled(), self.pending_disk != null, e.tokens.len, shared)) return false;
-            if (e.id != 0 and std.mem.indexOfScalar(u64, live_shared_ids, e.id) != null) return false;
+            // An unnumbered entry is a synchronous loan, never a source of donated buffers.
+            if (e.id == 0 or std.mem.indexOfScalar(u64, live_shared_ids, e.id) != null) return false;
             beginCheckout(e, slot_id.?, .whole);
             log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
             return true;
@@ -1175,6 +1215,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 return "no per-row price";
             }
             // A trim never keeps media rows, as the incoming candidate's does not.
+            if (e.vision_key != 0 and e.media_start == null) return "media boundary unknown";
             const limit = @min(e.tokens.len -| 1, e.media_start orelse e.tokens.len);
             var tl: usize = undefined;
             if (e.ssm_checkpoints) |list| {
@@ -1268,6 +1309,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }
             const h_idx = holder_idx orelse return "no restore point fits";
+            if (e.vision_key != 0 and e.media_start == null) return "media boundary unknown";
             const limit = @min(e.tokens.len -| 1, e.media_start orelse e.tokens.len);
             const keep_idx = pickRowHoldingVictimTrimIdx(allow, limit, list, h_idx) orelse return "no restore point fits";
             const tl = list[keep_idx].pos;
@@ -1307,6 +1349,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const old_bytes = e.kv_bytes;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.snapshot.step = tl;
             e.stampHead();
             e.tokens_hash = disk_format.hashTokens(tokens);
             e.snapshot_gen = types.bumpCounter(&self.counter);
