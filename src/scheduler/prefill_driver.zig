@@ -805,12 +805,29 @@ pub fn restoreLookup(
             }
         }
     };
+    var mk_salted_key: []u32 = &.{};
+    defer if (mk_salted_key.len > 0) host.allocator.free(mk_salted_key);
+    const lookup_prompt: []const u32 = if (!slot.skipPrefixCache()) blk_mk: {
+        if (slot.mongrel_kv) |mk| {
+            mk_salted_key = mongrelkv.buildSaltedPrefixKey(
+                host.allocator,
+                slot.full_prompt,
+                mk.staged.pos_offset,
+                mk.staged.n_tokens,
+                &mk.pinned_sha256,
+            ) catch break :blk_mk slot.full_prompt;
+            break :blk_mk mk_salted_key;
+        }
+        break :blk_mk slot.full_prompt;
+    } else slot.full_prompt;
+    const skip_lookup = slot.skipPrefixCache() or (slot.mongrel_kv != null and mk_salted_key.len == 0);
+    const eff_disk_arm: prefix_cache_mod.DiskArm = if (slot.mongrel_kv != null) .off else disk_arm;
     return hc.lookupImpl(
         slot.cache,
         slot.moe_seq_offset,
         lk.rec,
         xfm_ptr.s,
-        slot.full_prompt,
+        lookup_prompt,
         slot.has_tools,
         slot.vision_key,
         slot.media_start,
@@ -822,9 +839,9 @@ pub fn restoreLookup(
             .head_ptr = if (mtp_head) |h| h.toOpaque() else null,
         } else null) else null,
         restoreCheckoutSlotId(slot),
-        slot.skipPrefixCache(),
+        skip_lookup,
         live_shared.items,
-        disk_arm,
+        eff_disk_arm,
     );
 }
 
@@ -887,6 +904,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         use_head_mtp: bool = false,
         use_drafter_rounds: bool = false,
         hot_matched: u32 = 0,
+        mk_hot_matched: usize = 0,
         /// Restored rows belong to this slot (checkout or SSD restore) and are credited in admission.
         hot_checked_out: bool = false,
         /// Spec caches restored with the prefix until `PrefillJob.init` adopts them.
@@ -1331,7 +1349,23 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 if (lookup.matched == 0) "nothing" else if (hc.last_restored_live) "the live state" else if (hc.last_restored_held) "a held restore point (RAM)" else if (hc.last_restored_disk_id != null) "SSD" else "RAM",
                 lookup_ns / std.time.ns_per_ms,
             )) |line| log.info("{s} req={d}\n", .{ line, slot.request_id }) else |_| {}
-            if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
+            var mk_hot_matched: usize = 0;
+            if (slot.mongrel_kv) |mk| {
+                const salted_len = slot.full_prompt.len + @as(usize, mk.staged.n_tokens);
+                if (lookup.matched > 0 and lookup.matched <= salted_len) {
+                    mk_hot_matched = lookup.matched;
+                    const hydrated_end: usize = @as(usize, mk.staged.pos_offset) + @as(usize, mk.staged.n_tokens);
+                    const prompt_covered: usize = if (mk_hot_matched >= hydrated_end)
+                        mk_hot_matched - @as(usize, mk.staged.n_tokens)
+                    else
+                        @min(mk_hot_matched, @as(usize, mk.staged.pos_offset));
+                    hot_matched = @intCast(@min(prompt_covered, slot.full_prompt.len));
+                    hot_checked_out = lookup.ownsRestoredRows();
+                    slot.restored_entry.* = lookup.entry_id;
+                    slot.restored_whole.* = lookup.entry_id != 0 and (lookup.checked_out or lookup.whole_entry);
+                    slot.restored_disk.* = lookup.disk_restore;
+                }
+            } else if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
                 hot_matched = @intCast(lookup.matched);
                 hot_checked_out = lookup.ownsRestoredRows();
                 slot.restored_entry.* = lookup.entry_id;
@@ -1398,6 +1432,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 .s = xfm_ptr.s,
             });
             sp.hot_matched = hot_matched;
+            sp.mk_hot_matched = mk_hot_matched;
             sp.hot_checked_out = hot_checked_out;
             sp.mtp_restored = takeOwned(generate_mod.MtpRestored, &mtp_restored);
             sp.vision_consumed = if (hot_matched > 0)
@@ -1609,7 +1644,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             var run_prefill_tokens = prefill_tokens;
             if (slot.mongrel_kv) |mk| {
                 const has_vision = slot.vision_embeddings.* != null or slot.deferred_media != null;
-                const prefix_consumed = try mongrelkv_hydrate.hydrateBuffers(
+                const prefix_consumed = try mongrelkv_hydrate.hydrateBuffersWithPrefix(
                     slot.allocator,
                     slot.model.handle.?,
                     slot.cache,
@@ -1619,8 +1654,11 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     slot.full_prompt,
                     has_vision,
                     mk,
+                    sp.mk_hot_matched,
                 );
                 run_prefill_tokens = slot.full_prompt[prefix_consumed..];
+                hot_matched = @intCast(prefix_consumed);
+                sp.hot_matched = hot_matched;
             }
             const pricing_opt = sp.pricing();
             sp.cp_stride = cp_stride;

@@ -37,9 +37,15 @@ pub const SecurityError = error{
     BaseFingerprintMismatch,
     OscarFoldedMismatch,
     HybridFingerprintMismatch,
+    ExpiredOrNotYetValid,
     InvalidHexDigest,
     InvalidBase64,
     OutOfMemory,
+};
+
+pub const ModelBaseFingerprint = struct {
+    vo_basis_sha256: ?[64]u8 = null,
+    is_oscar_rv_folded: ?bool = null,
 };
 
 pub const Policy = struct {
@@ -61,6 +67,9 @@ pub const Policy = struct {
     expected_tokenizer_fingerprint: ?[]const u8 = null,
     expected_adapter_fingerprint: ?[]const u8 = null,
     expected_prefix_token_sha256: ?[]const u8 = null,
+    /// Optional explicit wall-clock Unix epoch seconds for `[valid_from_ts, valid_to_ts]` checks.
+    /// When null, current wall-clock time is read whenever a manifest sets non-zero temporal bounds.
+    current_unix_ts: ?i64 = null,
 };
 
 pub const BaseFingerprint = struct {
@@ -83,6 +92,8 @@ pub const ManifestInfo = struct {
     adapter_fingerprint: ?[]const u8 = null,
     prefix_token_sha256: ?[]const u8 = null,
     captured_token_origin: ?u32 = null,
+    valid_from_ts: i64 = 0,
+    valid_to_ts: i64 = 0,
     enable_thinking: ?bool = null,
     base_fingerprint: ?BaseFingerprint = null,
 };
@@ -92,16 +103,44 @@ pub const VerifiedPage = struct {
     crc32: u32,
     sha256_hex: [64]u8,
     has_manifest: bool = false,
+    manifest_sha256: ?[64]u8 = null,
+    raw_sha256: ?[64]u8 = null,
     system_prompt_sha256: ?[64]u8 = null,
     vo_basis_sha256: ?[64]u8 = null,
     is_oscar_rv_folded: ?bool = null,
     captured_token_origin: u32 = 0,
+    valid_from_ts: i64 = 0,
+    valid_to_ts: i64 = 0,
 
     pub fn deinit(self: *VerifiedPage, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
         self.* = undefined;
     }
 };
+
+/// Current wall-clock Unix timestamp in seconds (fail-closed if unavailable or negative).
+pub fn currentUnixTsSeconds() SecurityError!i64 {
+    if (comptime builtin.os.tag == .windows) {
+        const w = struct {
+            extern "c" fn _time64(timer: ?*i64) i64;
+        };
+        const raw = w._time64(null);
+        if (raw < 0) return error.ExpiredOrNotYetValid;
+        return raw;
+    }
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0 or ts.sec < 0) return error.ExpiredOrNotYetValid;
+    return @intCast(ts.sec);
+}
+
+/// Enforce `[valid_from_ts, valid_to_ts]` temporal bounds against `current_unix_ts` (or wall clock).
+pub fn enforceValidityWindow(valid_from_ts: i64, valid_to_ts: i64, explicit_now_ts: ?i64) SecurityError!void {
+    if (valid_to_ts > 0 and valid_from_ts > valid_to_ts) return error.ExpiredOrNotYetValid;
+    if (explicit_now_ts == null and valid_from_ts == 0 and valid_to_ts == 0) return;
+    const now_ts = explicit_now_ts orelse try currentUnixTsSeconds();
+    if (now_ts < valid_from_ts) return error.ExpiredOrNotYetValid;
+    if (valid_to_ts > 0 and now_ts > valid_to_ts) return error.ExpiredOrNotYetValid;
+}
 
 pub fn computeCrc32(data: []const u8) u32 {
     return std.hash.Crc32.hash(data);
@@ -538,10 +577,7 @@ pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFin
 }
 
 /// Parse a standalone `mindfall_base_fingerprint.json` file from a directory using confined POSIX I/O.
-pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8) SecurityError!?struct {
-    vo_basis_sha256: ?[64]u8,
-    is_oscar_rv_folded: ?bool,
-} {
+pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8) SecurityError!?ModelBaseFingerprint {
     const raw = (try tryReadConfinedSibling(allocator, dir, BASE_FINGERPRINT_FILENAME, MAX_MANIFEST_BYTES)) orelse return null;
     defer allocator.free(raw);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidBaseFingerprint;
@@ -700,6 +736,16 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
         },
         else => return error.InvalidManifestJson,
     };
+    if (obj.get("valid_from_ts")) |v| switch (v) {
+        .null => {},
+        .integer => |i| info.valid_from_ts = i,
+        else => return error.InvalidManifestJson,
+    };
+    if (obj.get("valid_to_ts")) |v| switch (v) {
+        .null => {},
+        .integer => |i| info.valid_to_ts = i,
+        else => return error.InvalidManifestJson,
+    };
     if (obj.get("base_fingerprint")) |v| switch (v) {
         .null => {},
         .object => |bobj| info.base_fingerprint = try parseBaseFingerprintObject(bobj),
@@ -764,6 +810,8 @@ pub fn verifyPageAndManifest(
 
     if (mjson.len > policy.max_manifest_bytes) return error.SizeLimitExceeded;
     out.has_manifest = true;
+    out.manifest_sha256 = computeSha256Hex(mjson);
+    if (raw_bytes) |rb| out.raw_sha256 = computeSha256Hex(rb);
 
     if (policy.hmac_key) |key| {
         try verifyManifestHmac(mjson, key);
@@ -776,6 +824,9 @@ pub fn verifyPageAndManifest(
     const info = parsed_m.info;
 
     out.captured_token_origin = info.captured_token_origin orelse 0;
+    out.valid_from_ts = info.valid_from_ts;
+    out.valid_to_ts = info.valid_to_ts;
+    try enforceValidityWindow(out.valid_from_ts, out.valid_to_ts, policy.current_unix_ts);
 
     // Verify `.raw` sidecar `content_hash` + combined `checksum` whenever declared or HMAC-authenticated (`spec/SECURITY.md` §1.2).
     const has_content_hash = info.content_hash != null and info.content_hash.?.len > 0;

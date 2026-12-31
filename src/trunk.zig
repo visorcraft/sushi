@@ -1132,6 +1132,24 @@ pub const Trunk = struct {
     pub const forwardWithCapture = trunk_ops.forwardWithCapture;
     pub const forwardWithCaptureAll = trunk_ops.forwardWithCaptureAll;
     pub const VerifyLaps = trunk_ops.VerifyLaps;
+    /// Active floating-point activation/KV dtype of the loaded model: reads loaded embedding
+    /// scales (quantized) or dense embedding / final norm weight dtype, defaulting to `.bfloat16`.
+    pub fn actDtype(self: *const Trunk) mlx.mlx_dtype {
+        const probe = if (self.emb.s.ctx != null)
+            self.emb.s
+        else if (self.emb.w.ctx != null)
+            self.emb.w
+        else if (self.final_norm.ctx != null)
+            self.final_norm
+        else
+            return .bfloat16;
+        const dt = mlx.mlx_array_dtype(probe);
+        return switch (dt) {
+            .float16, .bfloat16, .float32 => dt,
+            else => .bfloat16,
+        };
+    }
+
     pub const VerifyRollback = trunk_ops.VerifyRollback;
     pub const forwardRowAxisVerify = trunk_ops.forwardRowAxisVerify;
     pub const releaseJoinedVerifyLogits = trunk_ops.releaseJoinedVerifyLogits;

@@ -15,6 +15,7 @@ const kv_disk_cache = @import("../kv_disk_client.zig");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
+const mongrelkv = @import("../mongrelkv/root.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_cache_mod = @import("../prefix_cache_client.zig");
@@ -72,6 +73,7 @@ pub const PrefixSlot = struct {
     media_start: ?usize = null,
     has_tools: bool = false,
     has_mongrel_kv: bool = false,
+    mongrel_kv: ?*const mongrelkv.PreparedRequest = null,
     restored_disk: *?kv_disk_cache.RestoredRows,
     restored_entry: *u64,
     restored_whole: *bool,
@@ -596,7 +598,11 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
 /// Called from the inference thread BEFORE `markFinished` broadcasts, or at cull/cleanup on cancelled paths.
 /// Skipped for pad-only generations, errored slots, and unreadable Metal error latches.
 pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
-    if (slot.has_mongrel_kv or slot.no_store_prefix_cache) return;
+    const is_pure_mk = if (slot.mongrel_kv) |mk|
+        mk.staged.isCompletePureAttentionMkkv() and slot.cache.config.variant != 0
+    else
+        false;
+    if ((slot.has_mongrel_kv and !is_pure_mk) or slot.no_store_prefix_cache) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code.* != null) return;
     if (mlx.errorPending()) return;
@@ -609,7 +615,21 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     const n_gen = gen_ptr.generated_ids.items.len;
     if (commitDeclinesPadOnly(n_gen, slot.was_pad_only)) return;
 
-    const total_len = slot.full_prompt.len + gen_ptr.generated_ids.items.len;
+    const mk_prompt_key: []u32 = if (is_pure_mk) blk_mk: {
+        const mk = slot.mongrel_kv.?;
+        break :blk_mk mongrelkv.buildSaltedPrefixKey(
+            host.allocator,
+            slot.full_prompt,
+            mk.staged.pos_offset,
+            mk.staged.n_tokens,
+            &mk.pinned_sha256,
+        ) catch return;
+    } else &.{};
+    defer if (mk_prompt_key.len > 0) host.allocator.free(mk_prompt_key);
+    const prompt_key = if (mk_prompt_key.len > 0) mk_prompt_key else slot.full_prompt;
+
+    const total_len = prompt_key.len + gen_ptr.generated_ids.items.len;
+    if (is_pure_mk and slot.cache.step != total_len) return;
     host.hooks.prepare_commit(slot.raw) catch |err| {
         log.warn("[hot-cache] {s} failed: {s} — not committed\n", .{ host.hooks.prepare_commit_label(slot.raw), mlx.settledErrorName(err) });
         return;
@@ -620,9 +640,9 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     };
     const total_tokens = host.allocator.alloc(u32, total_len) catch return;
     defer host.allocator.free(total_tokens);
-    @memcpy(total_tokens[0..slot.full_prompt.len], slot.full_prompt);
-    @memcpy(total_tokens[slot.full_prompt.len..], gen_ptr.generated_ids.items);
-    host.hooks.publish_live(host.raw, slot.raw, hc, total_tokens);
+    @memcpy(total_tokens[0..prompt_key.len], prompt_key);
+    @memcpy(total_tokens[prompt_key.len..], gen_ptr.generated_ids.items);
+    if (!is_pure_mk) host.hooks.publish_live(host.raw, slot.raw, hc, total_tokens);
 
     var end_note: []const u8 = "";
     if (host.hooks.take_decode_end_point(slot.raw, hc, gen_ptr) orelse takeDecodeEndPoint(slot, gen_ptr)) |end| {
@@ -639,7 +659,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     if (ssm_cps_slice.len == 0 and gen_ptr.ssm_checkpoint_alloc != null) {
         gen_ptr.ssm_checkpoint_alloc.?.free(ssm_cps_slice);
     }
-    if (host.hooks.commit_own(hc, slot.raw, gen_ptr, total_tokens, ssm_cps_opt, slot.full_prompt.len)) {
+    if (host.hooks.commit_own(hc, slot.raw, gen_ptr, total_tokens, ssm_cps_opt, prompt_key.len)) {
         host.hooks.publish_hot_cache_residency(host.raw);
         return;
     }
@@ -689,7 +709,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         slot.media_start,
         ssm_cps_opt,
         mtp_commit,
-        slot.full_prompt.len,
+        prompt_key.len,
         ring_cps,
         .{
             .end_note = end_note,
@@ -742,6 +762,7 @@ const StubSlot = struct {
     media_start: ?usize = null,
     has_tools: bool = false,
     has_mongrel_kv: bool = false,
+    mongrel_kv: ?*const mongrelkv.PreparedRequest = null,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     restored_entry: u64 = 0,
     restored_whole: bool = false,

@@ -586,7 +586,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // the tier persists per-position SSM checkpoints beside the KV chunks
             // and restores both.
             if (self.disk) |*d| disk: {
-                if (disk_arm == .off) break :disk;
+                if (disk_arm == .off or target_cache.config.variant != 0) break :disk;
                 if (rec == .arch) {
                     const ram_eff = if (match) |m| hybridRamFloor(&self.entries.items[m.idx], m.shared, prompt_ids.len) else 0;
                     const pv = prefix_vtable.get(rec.arch.tag);

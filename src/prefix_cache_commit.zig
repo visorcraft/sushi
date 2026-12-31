@@ -1889,7 +1889,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const lazy_disk = self.lazyDiskPersist();
             var record_taken = false;
             var oversized_pending = false;
-            if (capturesLiveForDisk(self) and disk_len > 0) {
+            if (quant_config.variant == 0 and capturesLiveForDisk(self) and disk_len > 0) {
                 capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, eff_media_chain, restored, prompt_len, ssm_cps, mtp, new_rings);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
@@ -1961,7 +1961,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
-                if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
+                if (quant_config.variant == 0 and lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
                     capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, eff_media_chain, restored, prompt_len, eff_cps, mtp, new_rings);
                     if (self.pending_disk != null) {
                         self.disk_dirty = true;

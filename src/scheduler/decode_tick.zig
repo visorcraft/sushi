@@ -391,8 +391,9 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
         mtp_tick.runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
     }
     // A slot in company decodes as a plain row of the grouped tick; alone it runs solo.
+    // MongrelKV-hydrated slots own normal per-slot KV/SSM state once hydrated and batch freely.
     for (rows_buf[0..rows_n]) |slot| {
-        if (slot.mongrel_kv == null and sched.rowsInCompany(slot, rows_buf[0..rows_n], batchable_buf[0..batchable_n]) and batchable_n < batchable_buf.len) {
+        if (sched.rowsInCompany(slot, rows_buf[0..rows_n], batchable_buf[0..batchable_n]) and batchable_n < batchable_buf.len) {
             batchable_buf[batchable_n] = slot;
             batchable_n += 1;
         } else tickUnit((&slot)[0..1], runSingleDecodeTick(sch, slot), "[scheduler] a row");

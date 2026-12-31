@@ -21,6 +21,7 @@ const arch_load = @import("../arch/handle.zig");
 const arch_state = @import("../arch/handle.zig");
 const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const mongrelkv_hydrate = @import("../mongrelkv_hydrate.zig");
 
 const trellis_kernels = @import("sushi_trellis").kernels;
 const ModelConfig = model_mod.ModelConfig;
@@ -100,6 +101,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     };
     const warmup_ns: u64 = @intCast(warmup_start.untilNow(io, .awake).nanoseconds);
     log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
+    mongrelkv_hydrate.warmupOps(xfm);
     if (tp.on() and tp.isFollower()) {
         try arch_load.followUntilWarmDone(xfm);
         tp_warm_done = true;

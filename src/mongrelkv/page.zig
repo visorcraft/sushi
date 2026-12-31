@@ -181,6 +181,22 @@ pub const StagedKvLayer = struct {
     }
 };
 
+/// Result of planning pure-GQA hydration against an existing salted prefix cache restore of `existing_prefix` tokens.
+pub const SlicePlan = struct {
+    pub const Kind = enum {
+        full,
+        partial_slice,
+        already_covered,
+    };
+
+    kind: Kind,
+    prefix_prefill_start: u32,
+    prefix_prefill_end: u32,
+    kv_slice_start: u32,
+    kv_slice_len: u32,
+    final_hydrated_end: u32,
+};
+
 pub const StagedQsaIndexer = struct {
     layer_id: u32,
     idx_hd: u32,
@@ -221,6 +237,7 @@ pub const StagedHydration = struct {
     pos_offset: u32,
     captured_token_origin: u32,
     sparse_swa_compacted: bool,
+    is_complete_pure_attention_mkkv: bool = false,
     page_crc32: u32,
     page_sha256: [64]u8,
     isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
@@ -263,6 +280,180 @@ pub const StagedHydration = struct {
         if (self.page_crc32 != expected_crc32) return error.ToctouMismatch;
         const ok = security.ctEqHex32(&self.page_sha256, expected_sha256) catch return error.ToctouMismatch;
         if (!ok) return error.ToctouMismatch;
+    }
+
+    /// True iff this staged page is a complete pure-attention (non-SWA, non-hybrid) MKKV page
+    /// eligible for salted HotPrefixCache reuse and partial-overlap slice-injection.
+    pub fn isCompletePureAttentionMkkv(self: *const StagedHydration) bool {
+        return self.format == .mkkv and self.is_complete_pure_attention_mkkv and !self.sparse_swa_compacted and self.kv_layers.len > 0;
+    }
+
+    /// Plan hydration against `existing_prefix` tokens already resident in the slot cache:
+    /// - `existing_prefix <= pos_offset`: prefill `[existing_prefix .. pos_offset)` then inject full page.
+    /// - `pos_offset < existing_prefix < pos_offset + n_tokens`: pure-GQA partial-overlap slice-injection
+    ///   of `[existing_prefix - pos_offset .. n_tokens)` (keys already RoPE-rebased by `pos_offset - origin`,
+    ///   zero double shift). Fails closed on sparse-SWA or hybrid pages.
+    /// - `existing_prefix >= pos_offset + n_tokens`: page already covered (0 KV writes) on pure-GQA.
+    pub fn slicePlan(self: *const StagedHydration, existing_prefix: u32) HydrateError!SlicePlan {
+        const end_pos = std.math.add(u32, self.pos_offset, self.n_tokens) catch return error.ContextOverflow;
+        if (existing_prefix <= self.pos_offset) {
+            if (existing_prefix > 0 and !self.isCompletePureAttentionMkkv()) {
+                return error.UnsupportedPosOffset;
+            }
+            return .{
+                .kind = .full,
+                .prefix_prefill_start = existing_prefix,
+                .prefix_prefill_end = self.pos_offset,
+                .kv_slice_start = 0,
+                .kv_slice_len = self.n_tokens,
+                .final_hydrated_end = end_pos,
+            };
+        }
+        if (!self.isCompletePureAttentionMkkv()) return error.UnsupportedPosOffset;
+        if (existing_prefix >= end_pos) {
+            return .{
+                .kind = .already_covered,
+                .prefix_prefill_start = existing_prefix,
+                .prefix_prefill_end = existing_prefix,
+                .kv_slice_start = self.n_tokens,
+                .kv_slice_len = 0,
+                .final_hydrated_end = existing_prefix,
+            };
+        }
+        const slice_start = existing_prefix - self.pos_offset;
+        return .{
+            .kind = .partial_slice,
+            .prefix_prefill_start = existing_prefix,
+            .prefix_prefill_end = existing_prefix,
+            .kv_slice_start = slice_start,
+            .kv_slice_len = self.n_tokens - slice_start,
+            .final_hydrated_end = end_pos,
+        };
+    }
+
+    /// Estimate resident CPU heap bytes owned by this staged hydration (for bounded admission cache accounting).
+    pub fn estimateMemoryBytes(self: *const StagedHydration) usize {
+        var total: usize = @sizeOf(StagedHydration);
+        for (self.kv_layers) |l| {
+            total +|= l.k_bhtd_bf16.len * @sizeOf(u16) +| l.v_bhtd_bf16.len * @sizeOf(u16);
+        }
+        for (self.qsa_indexers) |q| {
+            total +|= q.ring_f32.len * @sizeOf(f32) +| q.pooled_f32.len * @sizeOf(f32);
+        }
+        for (self.recurrent_layers) |r| {
+            total +|= r.conv_f32.len * @sizeOf(f32) +| r.state_f32.len * @sizeOf(f32);
+        }
+        total +|= self.ple_conv_f32.len * @sizeOf(f32);
+        total +|= self.tok_hist.len * @sizeOf(i32);
+        total +|= self.last_h_nextn_f32.len * @sizeOf(f32);
+        total +|= self.last_hidden_f32.len * @sizeOf(f32);
+        return total;
+    }
+
+    /// Deep-clone this staged hydration into `allocator` (used by TOCTOU-safe digest & immutable caches
+    /// to avoid repeating wire decode, INT4/INT8 dequantization, and FP64 RoPE rebasing).
+    pub fn clone(self: *const StagedHydration, allocator: std.mem.Allocator) HydrateError!StagedHydration {
+        const kv = allocator.alloc(StagedKvLayer, self.kv_layers.len) catch return error.OutOfMemory;
+        var kv_done: usize = 0;
+        errdefer {
+            for (0..kv_done) |i| kv[i].deinit(allocator);
+            allocator.free(kv);
+        }
+        for (self.kv_layers, 0..) |l, i| {
+            const k = allocator.dupe(u16, l.k_bhtd_bf16) catch return error.OutOfMemory;
+            errdefer allocator.free(k);
+            const v = allocator.dupe(u16, l.v_bhtd_bf16) catch return error.OutOfMemory;
+            kv[i] = .{
+                .layer_id = l.layer_id,
+                .is_global = l.is_global,
+                .n_kv_heads = l.n_kv_heads,
+                .n_tokens = l.n_tokens,
+                .head_dim = l.head_dim,
+                .k_bhtd_bf16 = k,
+                .v_bhtd_bf16 = v,
+            };
+            kv_done = i + 1;
+        }
+
+        const qsa = allocator.alloc(StagedQsaIndexer, self.qsa_indexers.len) catch return error.OutOfMemory;
+        var qsa_done: usize = 0;
+        errdefer {
+            for (0..qsa_done) |i| qsa[i].deinit(allocator);
+            allocator.free(qsa);
+        }
+        for (self.qsa_indexers, 0..) |q, i| {
+            const ring: []f32 = if (q.ring_f32.len > 0) (allocator.dupe(f32, q.ring_f32) catch return error.OutOfMemory) else &.{};
+            errdefer if (ring.len > 0) allocator.free(ring);
+            const pool: []f32 = if (q.pooled_f32.len > 0) (allocator.dupe(f32, q.pooled_f32) catch return error.OutOfMemory) else &.{};
+            qsa[i] = .{
+                .layer_id = q.layer_id,
+                .idx_hd = q.idx_hd,
+                .pool_stride = q.pool_stride,
+                .n_pool = q.n_pool,
+                .ring_f32 = ring,
+                .pooled_f32 = pool,
+            };
+            qsa_done = i + 1;
+        }
+
+        const rec = allocator.alloc(StagedRecurrentLayer, self.recurrent_layers.len) catch return error.OutOfMemory;
+        var rec_done: usize = 0;
+        errdefer {
+            for (0..rec_done) |i| rec[i].deinit(allocator);
+            allocator.free(rec);
+        }
+        for (self.recurrent_layers, 0..) |r, i| {
+            const conv: []f32 = if (r.conv_f32.len > 0) (allocator.dupe(f32, r.conv_f32) catch return error.OutOfMemory) else &.{};
+            errdefer if (conv.len > 0) allocator.free(conv);
+            const st: []f32 = if (r.state_f32.len > 0) (allocator.dupe(f32, r.state_f32) catch return error.OutOfMemory) else &.{};
+            rec[i] = .{
+                .layer_id = r.layer_id,
+                .conv_rows = r.conv_rows,
+                .conv_dim = r.conv_dim,
+                .conv_f32 = conv,
+                .state_d0 = r.state_d0,
+                .state_d1 = r.state_d1,
+                .state_d2 = r.state_d2,
+                .state_f32 = st,
+            };
+            rec_done = i + 1;
+        }
+
+        const ple: []f32 = if (self.ple_conv_f32.len > 0) (allocator.dupe(f32, self.ple_conv_f32) catch return error.OutOfMemory) else &.{};
+        errdefer if (ple.len > 0) allocator.free(ple);
+        const th: []i32 = if (self.tok_hist.len > 0) (allocator.dupe(i32, self.tok_hist) catch return error.OutOfMemory) else &.{};
+        errdefer if (th.len > 0) allocator.free(th);
+        const nextn: []f32 = if (self.last_h_nextn_f32.len > 0) (allocator.dupe(f32, self.last_h_nextn_f32) catch return error.OutOfMemory) else &.{};
+        errdefer if (nextn.len > 0) allocator.free(nextn);
+        const lh: []f32 = if (self.last_hidden_f32.len > 0) (allocator.dupe(f32, self.last_hidden_f32) catch return error.OutOfMemory) else &.{};
+        errdefer if (lh.len > 0) allocator.free(lh);
+
+        return .{
+            .allocator = allocator,
+            .format = self.format,
+            .version = self.version,
+            .n_tokens = self.n_tokens,
+            .pos_offset = self.pos_offset,
+            .captured_token_origin = self.captured_token_origin,
+            .sparse_swa_compacted = self.sparse_swa_compacted,
+            .is_complete_pure_attention_mkkv = self.is_complete_pure_attention_mkkv,
+            .page_crc32 = self.page_crc32,
+            .page_sha256 = self.page_sha256,
+            .isolation_salt = self.isolation_salt,
+            .cache_variant = self.cache_variant,
+            .kv_layers = kv,
+            .qsa_indexers = qsa,
+            .recurrent_layers = rec,
+            .ple_layer_id = self.ple_layer_id,
+            .ple_conv_rows = self.ple_conv_rows,
+            .ple_conv_dim = self.ple_conv_dim,
+            .ple_conv_f32 = ple,
+            .tok_hist = th,
+            .last_h_nextn_f32 = nextn,
+            .has_mtp_layer = self.has_mtp_layer,
+            .chsp_rope_dim = self.chsp_rope_dim,
+            .last_hidden_f32 = lh,
+        };
     }
 };
 
@@ -1156,6 +1347,16 @@ fn stageMkkv(
     }
 
     const sparse_swa = geo.has_sliding_window and n_layers < geo.num_hidden_layers;
+    const concrete_layers: usize = @intCast(geo.num_hidden_layers);
+    var is_pure_attn = !geo.has_sliding_window and geo.arch == .standard_or_gemma and concrete_layers > 0 and n_layers == concrete_layers;
+    if (is_pure_attn and geo.layers.len > 0) {
+        for (0..@min(concrete_layers, geo.layers.len)) |li| {
+            if (geo.layers[li].kind != .full) {
+                is_pure_attn = false;
+                break;
+            }
+        }
+    }
     return .{
         .allocator = allocator,
         .format = .mkkv,
@@ -1164,6 +1365,7 @@ fn stageMkkv(
         .pos_offset = opts.pos_offset,
         .captured_token_origin = verified.captured_token_origin,
         .sparse_swa_compacted = sparse_swa,
+        .is_complete_pure_attention_mkkv = is_pure_attn,
         .page_crc32 = verified.crc32,
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
@@ -1204,14 +1406,14 @@ fn stageMhsp(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
+    // Fail closed on mismatched architecture or non-zero offset BEFORE running `mk_mhsp_decode`.
+    if (geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
+    if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
+
     var page: mk.mk_mhsp_page_t = undefined;
     const st = mk.mk_mhsp_decode(verified.bytes.ptr, verified.bytes.len, &page);
     if (st != mk.MK_OK) return mapCStatus(st);
     defer mk.mk_mhsp_page_free(&page);
-
-    // Fail closed on any architecture other than Qwen4 hybrid (`MHSP`) after verifying wire integrity.
-    if (geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
-    if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
 
@@ -1277,6 +1479,17 @@ fn stageMhsp(
     var kv_jobs: std.ArrayList(HybridKvJob) = .empty;
     defer kv_jobs.deinit(allocator);
 
+    const HybridRecJob = struct {
+        conv_ptr: [*c]const f32,
+        conv_len: usize,
+        state_ptr: [*c]const f32,
+        state_len: usize,
+        rec_slot_idx: usize,
+    };
+    var rec_jobs: std.ArrayList(HybridRecJob) = .empty;
+    defer rec_jobs.deinit(allocator);
+    var total_rec_elems: usize = 0;
+
     for (0..page.n_layer_rows) |i| {
         const layer = page.layers[i];
         const row = layer.row;
@@ -1334,16 +1547,13 @@ fn stageMhsp(
             if (page.envelope.n_pos > 0 and ((row.presence & mk.MK_MHSP_PRESENCE_CONV) == 0 or (row.presence & mk.MK_MHSP_PRESENCE_GDN) == 0)) {
                 return error.GeometryMismatch;
             }
-            const conv: []f32 = if ((row.presence & mk.MK_MHSP_PRESENCE_CONV) != 0)
-                try dupeFiniteF32(allocator, layer.gdn_conv_state, layer.gdn_conv_len)
-            else
-                &.{};
+            const has_conv = (row.presence & mk.MK_MHSP_PRESENCE_CONV) != 0 and layer.gdn_conv_len > 0 and layer.gdn_conv_state != null;
+            const has_gdn = (row.presence & mk.MK_MHSP_PRESENCE_GDN) != 0 and layer.gdn_state_len > 0 and layer.gdn_state != null;
+            const conv: []f32 = if (has_conv) (allocator.alloc(f32, layer.gdn_conv_len) catch return error.OutOfMemory) else &.{};
             errdefer if (conv.len > 0) allocator.free(conv);
-            const gdn: []f32 = if ((row.presence & mk.MK_MHSP_PRESENCE_GDN) != 0)
-                try dupeFiniteF32(allocator, layer.gdn_state, layer.gdn_state_len)
-            else
-                &.{};
+            const gdn: []f32 = if (has_gdn) (allocator.alloc(f32, layer.gdn_state_len) catch return error.OutOfMemory) else &.{};
             errdefer if (gdn.len > 0) allocator.free(gdn);
+            const rec_idx = rec_list.items.len;
             rec_list.append(allocator, .{
                 .layer_id = row.layer_id,
                 .conv_rows = h.gdn_dconv -| 1,
@@ -1354,6 +1564,60 @@ fn stageMhsp(
                 .state_d2 = h.gdn_dk,
                 .state_f32 = gdn,
             }) catch return error.OutOfMemory;
+            if (has_conv or has_gdn) {
+                total_rec_elems +|= conv.len +| gdn.len;
+                rec_jobs.append(allocator, .{
+                    .conv_ptr = if (has_conv) layer.gdn_conv_state else null,
+                    .conv_len = if (has_conv) layer.gdn_conv_len else 0,
+                    .state_ptr = if (has_gdn) layer.gdn_state else null,
+                    .state_len = if (has_gdn) layer.gdn_state_len else 0,
+                    .rec_slot_idx = rec_idx,
+                }) catch return error.OutOfMemory;
+            }
+        }
+    }
+
+    if (rec_jobs.items.len > 0) {
+        const rec_errs = allocator.alloc(?HydrateError, rec_jobs.items.len) catch return error.OutOfMemory;
+        defer allocator.free(rec_errs);
+        @memset(rec_errs, null);
+        var next_rec = std.atomic.Value(usize).init(0);
+        const MhspRecCtx = struct {
+            jobs: []const HybridRecJob,
+            rec_layers: []StagedRecurrentLayer,
+            errs: []?HydrateError,
+            next_job: *std.atomic.Value(usize),
+        };
+        const mhspRecWorker = struct {
+            fn run(ctx: *const MhspRecCtx, _: usize) void {
+                while (true) {
+                    const ji = ctx.next_job.fetchAdd(1, .monotonic);
+                    if (ji >= ctx.jobs.len) break;
+                    const job = ctx.jobs[ji];
+                    const dst = &ctx.rec_layers[job.rec_slot_idx];
+                    if (job.conv_len > 0) {
+                        copyFiniteF32Into(job.conv_ptr, job.conv_len, dst.conv_f32) catch |err| {
+                            ctx.errs[ji] = err;
+                            continue;
+                        };
+                    }
+                    if (job.state_len > 0) {
+                        copyFiniteF32Into(job.state_ptr, job.state_len, dst.state_f32) catch |err| {
+                            ctx.errs[ji] = err;
+                        };
+                    }
+                }
+            }
+        }.run;
+        const rec_ctx: MhspRecCtx = .{
+            .jobs = rec_jobs.items,
+            .rec_layers = rec_list.items,
+            .errs = rec_errs,
+            .next_job = &next_rec,
+        };
+        runParallelLayerJobs(rec_jobs.items.len, total_rec_elems, MAX_PARALLEL_STAGE_WORKERS, &rec_ctx, mhspRecWorker);
+        for (rec_errs) |err_opt| {
+            if (err_opt) |err| return err;
         }
     }
 
@@ -1448,14 +1712,14 @@ fn stageChsp(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
+    // Fail closed on mismatched architecture or non-zero offset BEFORE running `mk_chsp_decode`.
+    if (geo.arch != .nemotron_h_cascade) return error.UnsupportedArchitecture;
+    if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
+
     var page: mk.mk_chsp_page_t = undefined;
     const st = mk.mk_chsp_decode(verified.bytes.ptr, verified.bytes.len, &page);
     if (st != mk.MK_OK) return mapCStatus(st);
     defer mk.mk_chsp_page_free(&page);
-
-    // Fail closed on any architecture other than Nemotron-H / Cascade 3 (`CHSP`) after verifying wire integrity.
-    if (geo.arch != .nemotron_h_cascade) return error.UnsupportedArchitecture;
-    if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
 
@@ -1510,12 +1774,20 @@ fn stageChsp(
     const conv_dim: u32 = h.ssm_inner_size + 2 * h.ssm_n_groups * h.ssm_state_size;
     const conv_rows: u32 = h.ssm_conv_kernel -| 1;
 
+    var total_mamba_elems: usize = 0;
     for (0..page.n_mamba_layers) |i| {
         const ml = page.mamba_layers[i];
-        const conv = try dupeFiniteF32(allocator, ml.conv_state, ml.conv_len);
+        const conv: []f32 = if (ml.conv_len > 0 and ml.conv_state != null)
+            (allocator.alloc(f32, ml.conv_len) catch return error.OutOfMemory)
+        else
+            &.{};
         errdefer if (conv.len > 0) allocator.free(conv);
-        const ssm = try dupeFiniteF32(allocator, ml.ssm_state, ml.ssm_len);
+        const ssm: []f32 = if (ml.ssm_len > 0 and ml.ssm_state != null)
+            (allocator.alloc(f32, ml.ssm_len) catch return error.OutOfMemory)
+        else
+            &.{};
         errdefer if (ssm.len > 0) allocator.free(ssm);
+        total_mamba_elems +|= conv.len +| ssm.len;
         rec_list.append(allocator, .{
             .layer_id = mamba_ids.items[i],
             .conv_rows = conv_rows,
@@ -1527,6 +1799,51 @@ fn stageChsp(
             .state_f32 = ssm,
         }) catch return error.OutOfMemory;
     }
+    if (page.n_mamba_layers > 0) {
+        const rec_errs = allocator.alloc(?HydrateError, page.n_mamba_layers) catch return error.OutOfMemory;
+        defer allocator.free(rec_errs);
+        @memset(rec_errs, null);
+        var next_rec = std.atomic.Value(usize).init(0);
+        const ChspRecCtx = struct {
+            mamba_layers: [*c]const mk.mk_chsp_mamba_layer_t,
+            n_mamba: usize,
+            rec_layers: []StagedRecurrentLayer,
+            errs: []?HydrateError,
+            next_job: *std.atomic.Value(usize),
+        };
+        const chspRecWorker = struct {
+            fn run(ctx: *const ChspRecCtx, _: usize) void {
+                while (true) {
+                    const i = ctx.next_job.fetchAdd(1, .monotonic);
+                    if (i >= ctx.n_mamba) break;
+                    const ml = ctx.mamba_layers[i];
+                    const dst = &ctx.rec_layers[i];
+                    if (dst.conv_f32.len > 0) {
+                        copyFiniteF32Into(ml.conv_state, ml.conv_len, dst.conv_f32) catch |err| {
+                            ctx.errs[i] = err;
+                            continue;
+                        };
+                    }
+                    if (dst.state_f32.len > 0) {
+                        copyFiniteF32Into(ml.ssm_state, ml.ssm_len, dst.state_f32) catch |err| {
+                            ctx.errs[i] = err;
+                        };
+                    }
+                }
+            }
+        }.run;
+        const chsp_rec_ctx: ChspRecCtx = .{
+            .mamba_layers = page.mamba_layers,
+            .n_mamba = page.n_mamba_layers,
+            .rec_layers = rec_list.items,
+            .errs = rec_errs,
+            .next_job = &next_rec,
+        };
+        runParallelLayerJobs(page.n_mamba_layers, total_mamba_elems, MAX_PARALLEL_STAGE_WORKERS, &chsp_rec_ctx, chspRecWorker);
+        for (rec_errs) |err_opt| {
+            if (err_opt) |err| return err;
+        }
+    }
 
     var kv_list: std.ArrayList(StagedKvLayer) = .empty;
     errdefer {
@@ -1535,14 +1852,10 @@ fn stageChsp(
     }
     const kv_elems: usize = @as(usize, page.envelope.n_pos) * @as(usize, h.n_kv_heads) * @as(usize, h.head_dim);
     for (0..page.n_attn_layers) |i| {
-        const al = page.attn_layers[i];
         const k_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
         errdefer allocator.free(k_bhtd_bf16);
         const v_bhtd_bf16 = allocator.alloc(u16, kv_elems) catch return error.OutOfMemory;
         errdefer allocator.free(v_bhtd_bf16);
-        try stageHybridKvTensorToBhtdBf16(al.k_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, k_bhtd_bf16);
-        try stageHybridKvTensorToBhtdBf16(al.v_bytes, al.kv_bytes_len, h.kv_type, page.envelope.n_pos, h.n_kv_heads, h.head_dim, v_bhtd_bf16);
-
         kv_list.append(allocator, .{
             .layer_id = attn_ids.items[i],
             .is_global = true,
@@ -1552,6 +1865,54 @@ fn stageChsp(
             .k_bhtd_bf16 = k_bhtd_bf16,
             .v_bhtd_bf16 = v_bhtd_bf16,
         }) catch return error.OutOfMemory;
+    }
+    if (page.n_attn_layers > 0) {
+        const kv_errs = allocator.alloc(?HydrateError, page.n_attn_layers) catch return error.OutOfMemory;
+        defer allocator.free(kv_errs);
+        @memset(kv_errs, null);
+        var next_kv = std.atomic.Value(usize).init(0);
+        const ChspKvCtx = struct {
+            attn_layers: [*c]const mk.mk_chsp_attn_layer_t,
+            n_attn: usize,
+            kv_layers: []StagedKvLayer,
+            errs: []?HydrateError,
+            kv_type: u8,
+            n_pos: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            next_job: *std.atomic.Value(usize),
+        };
+        const chspKvWorker = struct {
+            fn run(ctx: *const ChspKvCtx, _: usize) void {
+                while (true) {
+                    const i = ctx.next_job.fetchAdd(1, .monotonic);
+                    if (i >= ctx.n_attn) break;
+                    const al = ctx.attn_layers[i];
+                    if (stageHybridKvTensorToBhtdBf16(al.k_bytes, al.kv_bytes_len, ctx.kv_type, ctx.n_pos, ctx.n_kv_heads, ctx.head_dim, ctx.kv_layers[i].k_bhtd_bf16)) |_| {} else |err| {
+                        ctx.errs[i] = err;
+                        continue;
+                    }
+                    if (stageHybridKvTensorToBhtdBf16(al.v_bytes, al.kv_bytes_len, ctx.kv_type, ctx.n_pos, ctx.n_kv_heads, ctx.head_dim, ctx.kv_layers[i].v_bhtd_bf16)) |_| {} else |err| {
+                        ctx.errs[i] = err;
+                    }
+                }
+            }
+        }.run;
+        const chsp_kv_ctx: ChspKvCtx = .{
+            .attn_layers = page.attn_layers,
+            .n_attn = page.n_attn_layers,
+            .kv_layers = kv_list.items,
+            .errs = kv_errs,
+            .kv_type = h.kv_type,
+            .n_pos = page.envelope.n_pos,
+            .n_kv_heads = h.n_kv_heads,
+            .head_dim = h.head_dim,
+            .next_job = &next_kv,
+        };
+        runParallelLayerJobs(page.n_attn_layers, page.n_attn_layers *| kv_elems, MAX_PARALLEL_STAGE_WORKERS, &chsp_kv_ctx, chspKvWorker);
+        for (kv_errs) |err_opt| {
+            if (err_opt) |err| return err;
+        }
     }
 
     const last_hidden = try dupeFiniteF32(allocator, page.last_hidden, page.last_hidden_len);
@@ -1576,15 +1937,21 @@ fn stageChsp(
     };
 }
 
+fn copyFiniteF32Into(ptr: [*c]const f32, len: usize, dst: []f32) HydrateError!void {
+    if (len == 0) return;
+    if (ptr == null or dst.len != len) return error.GeometryMismatch;
+    for (0..len) |i| {
+        const v = ptr[i];
+        if (!std.math.isFinite(v)) return error.NonFiniteValue;
+        dst[i] = v;
+    }
+}
+
 fn dupeFiniteF32(allocator: std.mem.Allocator, ptr: [*c]const f32, len: usize) HydrateError![]f32 {
     if (len == 0 or ptr == null) return &.{};
     const out = allocator.alloc(f32, len) catch return error.OutOfMemory;
     errdefer allocator.free(out);
-    for (0..len) |i| {
-        const v = ptr[i];
-        if (!std.math.isFinite(v)) return error.NonFiniteValue;
-        out[i] = v;
-    }
+    try copyFiniteF32Into(ptr, len, out);
     return out;
 }
 

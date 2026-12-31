@@ -157,6 +157,7 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
         .media_start = slot.media_start,
         .has_tools = slot.has_tools,
         .has_mongrel_kv = slot.mongrel_kv != null,
+        .mongrel_kv = slot.mongrel_kv,
         .restored_disk = &slot.restored_disk,
         .restored_entry = &slot.restored_entry,
         .restored_whole = &slot.restored_whole,

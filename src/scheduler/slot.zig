@@ -820,11 +820,18 @@ pub const Slot = struct {
         errdefer allocator.free(eos_owned);
 
         const has_mongrel_kv = params.mongrel_kv != null;
+        const is_pure_mongrel_kv = if (params.mongrel_kv) |mk|
+            mk.staged.isCompletePureAttentionMkkv() and params.vision_embeddings == null and params.deferred_media == null
+        else
+            false;
         const effective_cache_key: u64 = if (params.mongrel_kv) |mk| blk: {
             var h = std.hash.Wyhash.init(params.cache_key ^ mk.staged.cache_variant);
             h.update(&mk.staged.isolation_salt);
             break :blk h.final();
         } else params.cache_key;
+        if (params.mongrel_kv) |mk| {
+            cache.config.variant = (effective_cache_key ^ mk.staged.cache_variant) | 1;
+        }
         const cache_mode = params.prefix_cache_mode;
         slot.* = .{
             .allocator = allocator,
@@ -840,7 +847,7 @@ pub const Slot = struct {
             .vision_key = params.vision_key,
             .cache_key = effective_cache_key,
             .mongrel_kv = params.mongrel_kv,
-            .no_store_prefix_cache = has_mongrel_kv or (cache_mode != .read_write),
+            .no_store_prefix_cache = (has_mongrel_kv and !is_pure_mongrel_kv) or (cache_mode != .read_write),
             .may_continue = if (has_mongrel_kv) false else params.may_continue,
             .continuation_of = params.continuation_of,
             .media_start = media_start,
@@ -869,7 +876,7 @@ pub const Slot = struct {
                 .drafter_block_size = params.drafter_block_size,
                 .mtp_depth = params.mtp_depth,
             },
-            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = has_mongrel_kv or (cache_mode == .bypass) } },
+            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = (has_mongrel_kv and !is_pure_mongrel_kv) or (cache_mode == .bypass) } },
             .cached_tokens = params.cached_tokens,
             .state = .pending_prefill,
             .out_mu = .init,

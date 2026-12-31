@@ -38,6 +38,8 @@ const pack_state = @import("pack_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const residency_policy = @import("billing/residency.zig");
 const fast_model_mod = @import("fast_model.zig");
+const mongrelkv = @import("mongrelkv/root.zig");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 pub const FastModelMode = fast_model_mod.FastModelMode;
 pub const FastModelResolution = fast_model_mod.FastModelResolution;
@@ -466,6 +468,8 @@ pub const LoadedModel = struct {
             self.vision_encoder = null;
         }
         if (self.handle) |h| {
+            mongrelkv_hydrate.invalidateModelCache(arch_handle.trunk(h));
+            mongrelkv.invalidateBaseFingerprintCache(self.path);
             arch_handle.destroy(h, self.allocator);
             self.handle = null;
         }
@@ -574,6 +578,8 @@ pub const LoadedModel = struct {
             self.vision_encoder = null;
         }
         if (self.handle) |h| {
+            mongrelkv_hydrate.invalidateModelCache(arch_handle.trunk(h));
+            mongrelkv.invalidateBaseFingerprintCache(self.path);
             arch_handle.destroy(h, self.allocator);
             self.handle = null;
         }

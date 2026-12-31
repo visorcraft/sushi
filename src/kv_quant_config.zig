@@ -25,6 +25,9 @@ pub const KVQuantConfig = struct {
     /// scale+bias pair along the last axis. mlx-c convention is 64 for
     /// 4-, 6- and 8-bit weights; we match that.
     group_size: u32,
+    /// Prefix-cache isolation variant (0 = standard traffic; non-zero = cryptographically
+    /// salted MongrelKV tenant/page namespace, RAM-only).
+    variant: u64 = 0,
 
     pub const sym_i8_group_size: u32 = 16;
     pub const default_affine_group_size: u32 = 64;
