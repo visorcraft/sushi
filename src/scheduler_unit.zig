@@ -50,6 +50,8 @@ const spec_types = @import("spec_types.zig");
 const mtp_group_planner = @import("mtp_group_planner.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
+const mongrelkv_shared = @import("mongrelkv_shared.zig");
 
 const scheduler_cells = .{
     adaptive_config.active_profiles_cell,
@@ -63,6 +65,9 @@ const scheduler_cells = .{
     mtp_group_planner.state_cell,
     mtp_policy.state_cell,
     mtp_round.state_cell,
+    mongrelkv_hydrate.gpu_cache_cell,
+    mongrelkv_shared.hydrated_registry_cell,
+    mongrelkv_shared.admission_cache_cell,
 };
 
 fn keepShared() callconv(.c) void {

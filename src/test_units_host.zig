@@ -78,6 +78,9 @@ pub fn exportGpuTestHost() void {
                 @import("mtp_group_planner.zig").state_cell,
                 @import("mtp_policy.zig").state_cell,
                 @import("mtp_round.zig").state_cell,
+                @import("mongrelkv_hydrate.zig").gpu_cache_cell,
+                @import("mongrelkv_shared.zig").hydrated_registry_cell,
+                @import("mongrelkv_shared.zig").admission_cache_cell,
             };
             for (scheduler_cells) |Cell| _ = &Cell.keep;
             @import("scheduler_exports.zig").exportAll();

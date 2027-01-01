@@ -14,17 +14,38 @@ pub const LaunchConfig = struct {
     expected_system_prompt_sha256: ?[]const u8 = null,
     expected_base_fingerprint: ?[]const u8 = null,
     allow_inline_pages: bool = false,
-    /// Opt-in immutable path cache (default `false` — mutable paths stay 100% TOCTOU-safe).
+    /// Opt-in immutable path cache (default false). When false, disk pages use the TOCTOU-safe
+    /// stat-verified hydrated-first fast path (open/fstat fd checking dev/ino/size/mtime/ctime)
+    /// falling back to confined disk read + SHA-256/CRC32 on stat change or hydrated miss.
     immutable_page_cache: bool = false,
+    /// Opt-in escape hatch (default false) forcing a full confined disk re-read + SHA-256/CRC32
+    /// re-hash on every hit. Also enabled via `MONGRELKV_STRICT_DISK_REVERIFY=1`.
+    strict_disk_reverify: bool = false,
     /// Optional explicit wall-clock Unix epoch seconds for deterministic `[valid_from_ts, valid_to_ts]` tests.
     current_unix_ts: ?i64 = null,
-    max_inline_bytes: usize = security.MAX_PAGE_BYTES,
+    max_inline_bytes: ?usize = null,
 
     pub fn deinit(self: *LaunchConfig) void {
         if (self.hmac_key) |k| std.crypto.secureZero(u8, k);
         self.arena.deinit();
     }
 };
+
+fn envFlagTruthy(name: [*:0]const u8) bool {
+    const ptr = std.c.getenv(name) orelse return false;
+    const raw = std.mem.trim(u8, std.mem.span(ptr), " \t\r\n");
+    return std.ascii.eqlIgnoreCase(raw, "1") or
+        std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "yes") or
+        std.ascii.eqlIgnoreCase(raw, "on");
+}
+
+pub fn effectiveStrictDiskReverify(launch_cfg: ?*const LaunchConfig) bool {
+    if (launch_cfg) |lc| {
+        if (lc.strict_disk_reverify) return true;
+    }
+    return envFlagTruthy("MONGRELKV_STRICT_DISK_REVERIFY");
+}
 
 /// Build a deterministic salted prefix-cache token sequence for a pure-GQA MongrelKV request:
 /// `full_prompt[0..pos_offset] ++ [sentinel; n_tokens] ++ full_prompt[pos_offset..]`.
@@ -158,12 +179,435 @@ pub fn baseFingerprintDiskReadCount() u64 {
 
 pub const DEFAULT_ADMISSION_CACHE_MAX_ENTRIES: usize = 16;
 pub const DEFAULT_ADMISSION_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_PATH_META_MAX_ENTRIES: usize = 1024;
+pub const DEFAULT_PATH_META_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub const AdmissionCacheStats = struct {
     digest_hits: u64 = 0,
     immutable_hits: u64 = 0,
     stage_misses: u64 = 0,
     disk_reads: u64 = 0,
+    stat_path_hits: u64 = 0,
+    stat_path_misses: u64 = 0,
+    stat_path_stale_evictions: u64 = 0,
+    path_meta_entries: usize = 0,
+};
+
+pub const HydratedResidencyKey = page_mod.HydratedResidencyKey;
+pub const HydratedResidencyLease = page_mod.HydratedResidencyLease;
+
+pub const HydratedResidencyRegistry = struct {
+    const capacity = 64;
+    const Slot = struct {
+        occupied: bool = false,
+        pin_count: u32 = 0,
+        generation: u64 = 0,
+        key: HydratedResidencyKey = undefined,
+    };
+
+    mu: std.atomic.Mutex = .unlocked,
+    next_generation: u64 = 1,
+    slots: [capacity]Slot = @splat(.{}),
+
+    fn lock(self: *HydratedResidencyRegistry) void {
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn allocGenerationLocked(self: *HydratedResidencyRegistry) u64 {
+        const g = self.next_generation;
+        self.next_generation +%= 1;
+        if (self.next_generation == 0) self.next_generation = 1;
+        return g;
+    }
+
+    pub fn record(self: *HydratedResidencyRegistry, key: HydratedResidencyKey) void {
+        self.lock();
+        defer self.mu.unlock();
+        var free_idx: ?usize = null;
+        for (&self.slots, 0..) |*s, idx| {
+            if (s.occupied) {
+                if (s.key.eql(&key)) return;
+            } else if (free_idx == null) {
+                free_idx = idx;
+            }
+        }
+        if (free_idx) |fi| {
+            self.slots[fi] = .{
+                .occupied = true,
+                .pin_count = 0,
+                .generation = self.allocGenerationLocked(),
+                .key = key,
+            };
+        }
+    }
+
+    pub fn remove(self: *HydratedResidencyRegistry, key: *const HydratedResidencyKey) void {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.eql(key)) {
+                s.occupied = false;
+                s.pin_count = 0;
+                s.generation = 0;
+                return;
+            }
+        }
+    }
+
+    /// Atomically remove `key` iff it has zero active in-flight leases.
+    /// Returns true if removed (or already absent), false if currently pinned.
+    pub fn tryRemoveIfUnpinned(self: *HydratedResidencyRegistry, key: *const HydratedResidencyKey) bool {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.eql(key)) {
+                if (s.pin_count > 0) return false;
+                s.occupied = false;
+                s.pin_count = 0;
+                s.generation = 0;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    /// Atomically increment the pin count for `key` iff it is resident and pin count can grow.
+    /// Returns the slot's monotonic non-zero generation token on success, or `null` on miss.
+    pub fn tryPin(self: *HydratedResidencyRegistry, key: *const HydratedResidencyKey) ?u64 {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.eql(key)) {
+                if (s.pin_count == std.math.maxInt(u32)) return null;
+                s.pin_count += 1;
+                return s.generation;
+            }
+        }
+        return null;
+    }
+
+    pub fn releasePin(self: *HydratedResidencyRegistry, key: *const HydratedResidencyKey, generation: u64) void {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.eql(key) and s.generation == generation) {
+                if (s.pin_count > 0) s.pin_count -= 1;
+                return;
+            }
+        }
+    }
+
+    pub fn contains(self: *HydratedResidencyRegistry, key: *const HydratedResidencyKey) bool {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.eql(key)) return true;
+        }
+        return false;
+    }
+
+    pub fn invalidateModel(self: *HydratedResidencyRegistry, model_ptr: usize) void {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.occupied and s.key.model_ptr == model_ptr) {
+                s.occupied = false;
+                s.pin_count = 0;
+                s.generation = 0;
+            }
+        }
+    }
+
+    pub fn clearAll(self: *HydratedResidencyRegistry) void {
+        self.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            s.occupied = false;
+            s.pin_count = 0;
+            s.generation = 0;
+        }
+    }
+};
+
+var g_hydrated_registry: HydratedResidencyRegistry = .{};
+
+pub fn recordHydratedKey(key: HydratedResidencyKey) void {
+    g_hydrated_registry.record(key);
+}
+
+pub fn removeHydratedKey(key: *const HydratedResidencyKey) void {
+    g_hydrated_registry.remove(key);
+}
+
+pub fn isHydratedKeyResident(key: *const HydratedResidencyKey) bool {
+    return g_hydrated_registry.contains(key);
+}
+
+pub fn invalidateHydratedModel(model_ptr: usize) void {
+    g_hydrated_registry.invalidateModel(model_ptr);
+}
+
+pub fn clearHydratedRegistry() void {
+    g_hydrated_registry.clearAll();
+}
+
+pub const HydratedProbeTarget = struct {
+    format: page_mod.PageFormat,
+    isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
+    page_sha256: [64]u8,
+    page_crc32: u32,
+    pos_offset: u32,
+    captured_token_origin: u32,
+};
+
+pub const HydratedResidencyProbe = struct {
+    ctx: *const anyopaque,
+    is_resident_fn: *const fn (ctx: *const anyopaque, target: *const HydratedProbeTarget) bool,
+    acquire_lease_fn: ?*const fn (ctx: *const anyopaque, target: *const HydratedProbeTarget) ?HydratedResidencyLease = null,
+
+    pub fn isResident(self: HydratedResidencyProbe, target: *const HydratedProbeTarget) bool {
+        return self.is_resident_fn(self.ctx, target);
+    }
+
+    pub fn acquire(self: HydratedResidencyProbe, target: *const HydratedProbeTarget) ?HydratedResidencyLease {
+        const af = self.acquire_lease_fn orelse return null;
+        return af(self.ctx, target);
+    }
+};
+
+pub const KvLayerMeta = struct {
+    layer_id: u32,
+    is_global: bool,
+    n_kv_heads: u32,
+    n_tokens: u32,
+    head_dim: u32,
+};
+
+/// Lightweight verified page summary cached by `PageAdmissionCache.path_meta_lru`.
+/// Never retains raw page blobs or host KV/SSM tensor buffers.
+pub const VerifiedPageSummary = struct {
+    allocator: std.mem.Allocator,
+    format: page_mod.PageFormat,
+    version: u16,
+    n_tokens: u32,
+    pos_offset: u32,
+    captured_token_origin: u32,
+    sparse_swa_compacted: bool,
+    is_complete_pure_attention_mkkv: bool,
+    has_manifest: bool,
+    page_crc32: u32,
+    page_sha256: [64]u8,
+    isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
+    cache_variant: u64,
+    system_prompt_sha256: ?[64]u8 = null,
+    vo_basis_sha256: ?[64]u8 = null,
+    is_oscar_rv_folded: ?bool = null,
+    valid_from_ts: i64 = 0,
+    valid_to_ts: i64 = 0,
+    kv_layers: []KvLayerMeta = &.{},
+    recurrent_layer_ids: []u32 = &.{},
+    qsa_layer_ids: []u32 = &.{},
+    ple_layer_id: u32 = 0,
+    has_ple_conv: bool = false,
+    tok_hist: []i32 = &.{},
+
+    pub fn deinit(self: *VerifiedPageSummary) void {
+        if (self.kv_layers.len > 0) self.allocator.free(self.kv_layers);
+        if (self.recurrent_layer_ids.len > 0) self.allocator.free(self.recurrent_layer_ids);
+        if (self.qsa_layer_ids.len > 0) self.allocator.free(self.qsa_layer_ids);
+        if (self.tok_hist.len > 0) self.allocator.free(self.tok_hist);
+        self.* = undefined;
+    }
+
+    pub fn estimatedBytes(self: *const VerifiedPageSummary) usize {
+        return @sizeOf(VerifiedPageSummary) +|
+            self.kv_layers.len * @sizeOf(KvLayerMeta) +|
+            self.recurrent_layer_ids.len * @sizeOf(u32) +|
+            self.qsa_layer_ids.len * @sizeOf(u32) +|
+            self.tok_hist.len * @sizeOf(i32);
+    }
+
+    pub fn clone(self: *const VerifiedPageSummary, allocator: std.mem.Allocator) error{OutOfMemory}!VerifiedPageSummary {
+        const kv: []KvLayerMeta = if (self.kv_layers.len > 0) try allocator.dupe(KvLayerMeta, self.kv_layers) else &.{};
+        errdefer if (kv.len > 0) allocator.free(kv);
+        const rec: []u32 = if (self.recurrent_layer_ids.len > 0) try allocator.dupe(u32, self.recurrent_layer_ids) else &.{};
+        errdefer if (rec.len > 0) allocator.free(rec);
+        const qsa: []u32 = if (self.qsa_layer_ids.len > 0) try allocator.dupe(u32, self.qsa_layer_ids) else &.{};
+        errdefer if (qsa.len > 0) allocator.free(qsa);
+        const th: []i32 = if (self.tok_hist.len > 0) try allocator.dupe(i32, self.tok_hist) else &.{};
+        return .{
+            .allocator = allocator,
+            .format = self.format,
+            .version = self.version,
+            .n_tokens = self.n_tokens,
+            .pos_offset = self.pos_offset,
+            .captured_token_origin = self.captured_token_origin,
+            .sparse_swa_compacted = self.sparse_swa_compacted,
+            .is_complete_pure_attention_mkkv = self.is_complete_pure_attention_mkkv,
+            .has_manifest = self.has_manifest,
+            .page_crc32 = self.page_crc32,
+            .page_sha256 = self.page_sha256,
+            .isolation_salt = self.isolation_salt,
+            .cache_variant = self.cache_variant,
+            .system_prompt_sha256 = self.system_prompt_sha256,
+            .vo_basis_sha256 = self.vo_basis_sha256,
+            .is_oscar_rv_folded = self.is_oscar_rv_folded,
+            .valid_from_ts = self.valid_from_ts,
+            .valid_to_ts = self.valid_to_ts,
+            .kv_layers = kv,
+            .recurrent_layer_ids = rec,
+            .qsa_layer_ids = qsa,
+            .ple_layer_id = self.ple_layer_id,
+            .has_ple_conv = self.has_ple_conv,
+            .tok_hist = th,
+        };
+    }
+
+    pub fn fromStagedAndVerified(
+        allocator: std.mem.Allocator,
+        staged: *const page_mod.StagedHydration,
+        verified: *const security.VerifiedPage,
+    ) error{OutOfMemory}!VerifiedPageSummary {
+        const kv: []KvLayerMeta = if (staged.kv_layers.len > 0) try allocator.alloc(KvLayerMeta, staged.kv_layers.len) else &.{};
+        errdefer if (kv.len > 0) allocator.free(kv);
+        for (staged.kv_layers, 0..) |l, i| {
+            kv[i] = .{
+                .layer_id = l.layer_id,
+                .is_global = l.is_global,
+                .n_kv_heads = l.n_kv_heads,
+                .n_tokens = l.n_tokens,
+                .head_dim = l.head_dim,
+            };
+        }
+        const rec: []u32 = if (staged.recurrent_layers.len > 0) try allocator.alloc(u32, staged.recurrent_layers.len) else &.{};
+        errdefer if (rec.len > 0) allocator.free(rec);
+        for (staged.recurrent_layers, 0..) |r, i| rec[i] = r.layer_id;
+
+        const qsa: []u32 = if (staged.qsa_indexers.len > 0) try allocator.alloc(u32, staged.qsa_indexers.len) else &.{};
+        errdefer if (qsa.len > 0) allocator.free(qsa);
+        for (staged.qsa_indexers, 0..) |q, i| qsa[i] = q.layer_id;
+
+        const th: []i32 = if (staged.tok_hist.len > 0) try allocator.dupe(i32, staged.tok_hist) else &.{};
+        return .{
+            .allocator = allocator,
+            .format = staged.format,
+            .version = staged.version,
+            .n_tokens = staged.n_tokens,
+            .pos_offset = staged.pos_offset,
+            .captured_token_origin = staged.captured_token_origin,
+            .sparse_swa_compacted = staged.sparse_swa_compacted,
+            .is_complete_pure_attention_mkkv = staged.is_complete_pure_attention_mkkv,
+            .has_manifest = verified.has_manifest,
+            .page_crc32 = verified.crc32,
+            .page_sha256 = verified.sha256_hex,
+            .isolation_salt = staged.isolation_salt,
+            .cache_variant = staged.cache_variant,
+            .system_prompt_sha256 = verified.system_prompt_sha256,
+            .vo_basis_sha256 = verified.vo_basis_sha256,
+            .is_oscar_rv_folded = verified.is_oscar_rv_folded,
+            .valid_from_ts = verified.valid_from_ts,
+            .valid_to_ts = verified.valid_to_ts,
+            .kv_layers = kv,
+            .recurrent_layer_ids = rec,
+            .qsa_layer_ids = qsa,
+            .ple_layer_id = staged.ple_layer_id,
+            .has_ple_conv = staged.has_ple_conv or staged.ple_conv_f32.len > 0,
+            .tok_hist = th,
+        };
+    }
+
+    pub fn toMetadataOnlyStaged(self: *const VerifiedPageSummary, allocator: std.mem.Allocator) error{OutOfMemory}!page_mod.StagedHydration {
+        const kv: []page_mod.StagedKvLayer = if (self.kv_layers.len > 0) try allocator.alloc(page_mod.StagedKvLayer, self.kv_layers.len) else &.{};
+        errdefer if (kv.len > 0) allocator.free(kv);
+        for (self.kv_layers, 0..) |l, i| {
+            kv[i] = .{
+                .layer_id = l.layer_id,
+                .is_global = l.is_global,
+                .n_kv_heads = l.n_kv_heads,
+                .n_tokens = l.n_tokens,
+                .head_dim = l.head_dim,
+            };
+        }
+        const rec: []page_mod.StagedRecurrentLayer = if (self.recurrent_layer_ids.len > 0) try allocator.alloc(page_mod.StagedRecurrentLayer, self.recurrent_layer_ids.len) else &.{};
+        errdefer if (rec.len > 0) allocator.free(rec);
+        for (self.recurrent_layer_ids, 0..) |lid, i| {
+            rec[i] = .{
+                .layer_id = lid,
+                .conv_rows = 0,
+                .conv_dim = 0,
+                .conv_f32 = &.{},
+                .state_d0 = 0,
+                .state_d1 = 0,
+                .state_d2 = 0,
+                .state_f32 = &.{},
+            };
+        }
+        const qsa: []page_mod.StagedQsaIndexer = if (self.qsa_layer_ids.len > 0) try allocator.alloc(page_mod.StagedQsaIndexer, self.qsa_layer_ids.len) else &.{};
+        errdefer if (qsa.len > 0) allocator.free(qsa);
+        for (self.qsa_layer_ids, 0..) |lid, i| {
+            qsa[i] = .{
+                .layer_id = lid,
+                .idx_hd = 0,
+                .pool_stride = 0,
+                .n_pool = 0,
+                .ring_f32 = &.{},
+                .pooled_f32 = &.{},
+            };
+        }
+        const th: []i32 = if (self.tok_hist.len > 0) try allocator.dupe(i32, self.tok_hist) else &.{};
+        return .{
+            .allocator = allocator,
+            .format = self.format,
+            .version = self.version,
+            .n_tokens = self.n_tokens,
+            .pos_offset = self.pos_offset,
+            .captured_token_origin = self.captured_token_origin,
+            .sparse_swa_compacted = self.sparse_swa_compacted,
+            .is_complete_pure_attention_mkkv = self.is_complete_pure_attention_mkkv,
+            .page_crc32 = self.page_crc32,
+            .page_sha256 = self.page_sha256,
+            .isolation_salt = self.isolation_salt,
+            .cache_variant = self.cache_variant,
+            .metadata_only = true,
+            .kv_layers = kv,
+            .qsa_indexers = qsa,
+            .recurrent_layers = rec,
+            .ple_layer_id = self.ple_layer_id,
+            .has_ple_conv = self.has_ple_conv,
+            .tok_hist = th,
+        };
+    }
+
+    pub fn toCachedProvenance(self: *const VerifiedPageSummary) CachedProvenance {
+        return .{
+            .has_manifest = self.has_manifest,
+            .crc32 = self.page_crc32,
+            .sha256_hex = self.page_sha256,
+            .system_prompt_sha256 = self.system_prompt_sha256,
+            .vo_basis_sha256 = self.vo_basis_sha256,
+            .is_oscar_rv_folded = self.is_oscar_rv_folded,
+            .captured_token_origin = self.captured_token_origin,
+            .valid_from_ts = self.valid_from_ts,
+            .valid_to_ts = self.valid_to_ts,
+        };
+    }
+};
+
+const PathMetaEntry = struct {
+    tenant_id: []u8,
+    page_path: []u8,
+    policy_digest: [32]u8,
+    geo_hash: u64,
+    pos_offset: u32,
+    bundle_id: security.BundleStatIdentity,
+    summary: VerifiedPageSummary,
+    bytes_used: usize,
+};
+
+const PathMetaLookup = union(enum) {
+    hit: VerifiedPageSummary,
+    stale_evicted,
+    miss,
 };
 
 const CachedProvenance = struct {
@@ -188,6 +632,7 @@ const DigestCacheKey = struct {
     geo_hash: u64,
     pos_offset: u32,
     captured_token_origin: u32,
+    max_decoded_bytes: usize,
     tenant_hash: u64,
 
     fn eql(a: *const DigestCacheKey, b: *const DigestCacheKey) bool {
@@ -197,6 +642,7 @@ const DigestCacheKey = struct {
             a.geo_hash == b.geo_hash and
             a.pos_offset == b.pos_offset and
             a.captured_token_origin == b.captured_token_origin and
+            a.max_decoded_bytes == b.max_decoded_bytes and
             a.tenant_hash == b.tenant_hash and
             std.mem.eql(u8, &a.page_sha256, &b.page_sha256) and
             (!a.has_manifest_sha or std.mem.eql(u8, &a.manifest_sha256, &b.manifest_sha256)) and
@@ -206,6 +652,7 @@ const DigestCacheKey = struct {
 
 const DigestCacheEntry = struct {
     key: DigestCacheKey,
+    tenant_id: []u8,
     staged: page_mod.StagedHydration,
     bytes: usize,
     last_used: u64,
@@ -214,8 +661,7 @@ const DigestCacheEntry = struct {
 const ImmutableCacheKey = struct {
     path_hash: u64,
     path_len: usize,
-    allowed_dirs_hash: u64,
-    hmac_key_hash: u64,
+    policy_digest: [32]u8,
     geo_hash: u64,
     pos_offset: u32,
     tenant_hash: u64,
@@ -224,17 +670,17 @@ const ImmutableCacheKey = struct {
     fn eql(a: *const ImmutableCacheKey, b: *const ImmutableCacheKey) bool {
         return a.path_hash == b.path_hash and
             a.path_len == b.path_len and
-            a.allowed_dirs_hash == b.allowed_dirs_hash and
-            a.hmac_key_hash == b.hmac_key_hash and
             a.geo_hash == b.geo_hash and
             a.pos_offset == b.pos_offset and
             a.tenant_hash == b.tenant_hash and
-            a.generation == b.generation;
+            a.generation == b.generation and
+            std.mem.eql(u8, &a.policy_digest, &b.policy_digest);
     }
 };
 
 const ImmutableCacheEntry = struct {
     key: ImmutableCacheKey,
+    tenant_id: []u8,
     req_path: []u8,
     prov: CachedProvenance,
     staged: page_mod.StagedHydration,
@@ -242,8 +688,10 @@ const ImmutableCacheEntry = struct {
     last_used: u64,
 };
 
-const PageAdmissionCache = struct {
+pub const PageAdmissionCache = struct {
     mu: std.atomic.Mutex = .unlocked,
+    path_meta_lru: std.ArrayList(PathMetaEntry) = .empty,
+    path_meta_bytes: usize = 0,
     digest_entries: std.ArrayList(DigestCacheEntry) = .empty,
     digest_bytes: usize = 0,
     immutable_entries: std.ArrayList(ImmutableCacheEntry) = .empty,
@@ -256,11 +704,216 @@ const PageAdmissionCache = struct {
         while (!self.mu.tryLock()) std.atomic.spinLoopHint();
     }
 
-    fn lookupDigestClone(self: *PageAdmissionCache, allocator: std.mem.Allocator, key: *const DigestCacheKey) !?page_mod.StagedHydration {
+    fn lookupPathMetaStatVerified(
+        self: *PageAdmissionCache,
+        out_alloc: std.mem.Allocator,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        geo_hash: u64,
+        pos_offset: u32,
+        current_bundle_id: security.BundleStatIdentity,
+    ) error{OutOfMemory}!PathMetaLookup {
+        const a = std.heap.c_allocator;
+        self.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.geo_hash == geo_hash and
+                e.pos_offset == pos_offset and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                if (e.bundle_id.eql(current_bundle_id)) {
+                    const cloned = try e.summary.clone(out_alloc);
+                    if (idx + 1 < self.path_meta_lru.items.len) {
+                        const hit = self.path_meta_lru.orderedRemove(idx);
+                        self.path_meta_lru.appendAssumeCapacity(hit);
+                    }
+                    return .{ .hit = cloned };
+                }
+                var stale = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= stale.bytes_used;
+                a.free(stale.tenant_id);
+                a.free(stale.page_path);
+                stale.summary.deinit();
+                self.stats.stat_path_stale_evictions += 1;
+                return .stale_evicted;
+            }
+        }
+        self.stats.stat_path_misses += 1;
+        return .miss;
+    }
+
+    fn evictPathMeta(
+        self: *PageAdmissionCache,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        geo_hash: u64,
+        pos_offset: u32,
+    ) void {
+        const a = std.heap.c_allocator;
+        self.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.geo_hash == geo_hash and
+                e.pos_offset == pos_offset and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                var old = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= old.bytes_used;
+                a.free(old.tenant_id);
+                a.free(old.page_path);
+                old.summary.deinit();
+                return;
+            }
+        }
+    }
+
+    fn putPathMeta(
+        self: *PageAdmissionCache,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        geo_hash: u64,
+        pos_offset: u32,
+        bundle_id: security.BundleStatIdentity,
+        summary: *const VerifiedPageSummary,
+    ) void {
+        const entry_bytes = @sizeOf(PathMetaEntry) +| tenant_id.len +| page_path.len +| summary.estimatedBytes();
+        if (entry_bytes > DEFAULT_PATH_META_MAX_BYTES) return;
+        const a = std.heap.c_allocator;
+
+        const tcopy = a.dupe(u8, tenant_id) catch return;
+        const pcopy = a.dupe(u8, page_path) catch {
+            a.free(tcopy);
+            return;
+        };
+        const cloned = summary.clone(a) catch {
+            a.free(tcopy);
+            a.free(pcopy);
+            return;
+        };
+
+        self.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.geo_hash == geo_hash and
+                e.pos_offset == pos_offset and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                var old = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= old.bytes_used;
+                a.free(old.tenant_id);
+                a.free(old.page_path);
+                old.summary.deinit();
+                break;
+            }
+        }
+        while (self.path_meta_lru.items.len >= DEFAULT_PATH_META_MAX_ENTRIES or
+            (self.path_meta_bytes + entry_bytes > DEFAULT_PATH_META_MAX_BYTES and self.path_meta_lru.items.len > 0))
+        {
+            var old = self.path_meta_lru.orderedRemove(0);
+            self.path_meta_bytes -|= old.bytes_used;
+            a.free(old.tenant_id);
+            a.free(old.page_path);
+            old.summary.deinit();
+        }
+        self.path_meta_lru.append(a, .{
+            .tenant_id = tcopy,
+            .page_path = pcopy,
+            .policy_digest = policy_digest,
+            .geo_hash = geo_hash,
+            .pos_offset = pos_offset,
+            .bundle_id = bundle_id,
+            .summary = cloned,
+            .bytes_used = entry_bytes,
+        }) catch {
+            var c = cloned;
+            c.deinit();
+            a.free(tcopy);
+            a.free(pcopy);
+            return;
+        };
+        self.path_meta_bytes += entry_bytes;
+    }
+
+    pub fn invalidatePathMeta(self: *PageAdmissionCache) void {
+        const a = std.heap.c_allocator;
+        self.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items) |*e| {
+            a.free(e.tenant_id);
+            a.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearAndFree(a);
+        self.path_meta_bytes = 0;
+    }
+
+    pub fn invalidatePathMetaForTenant(self: *PageAdmissionCache, tenant_id: []const u8) void {
+        const a = std.heap.c_allocator;
+        self.lock();
+        defer self.mu.unlock();
+        var i: usize = 0;
+        while (i < self.path_meta_lru.items.len) {
+            if (std.mem.eql(u8, self.path_meta_lru.items[i].tenant_id, tenant_id)) {
+                var old = self.path_meta_lru.orderedRemove(i);
+                self.path_meta_bytes -|= old.bytes_used;
+                a.free(old.tenant_id);
+                a.free(old.page_path);
+                old.summary.deinit();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn invalidatePathMetaForPath(self: *PageAdmissionCache, page_path: []const u8) void {
+        const a = std.heap.c_allocator;
+        self.lock();
+        defer self.mu.unlock();
+        var i: usize = 0;
+        while (i < self.path_meta_lru.items.len) {
+            if (std.mem.eql(u8, self.path_meta_lru.items[i].page_path, page_path)) {
+                var old = self.path_meta_lru.orderedRemove(i);
+                self.path_meta_bytes -|= old.bytes_used;
+                a.free(old.tenant_id);
+                a.free(old.page_path);
+                old.summary.deinit();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn recordStatPathHit(self: *PageAdmissionCache) void {
+        self.lock();
+        defer self.mu.unlock();
+        self.stats.stat_path_hits += 1;
+    }
+
+    fn recordStatPathMiss(self: *PageAdmissionCache) void {
+        self.lock();
+        defer self.mu.unlock();
+        self.stats.stat_path_misses += 1;
+    }
+
+    fn lookupDigestClone(
+        self: *PageAdmissionCache,
+        allocator: std.mem.Allocator,
+        key: *const DigestCacheKey,
+        tenant_id: []const u8,
+    ) !?page_mod.StagedHydration {
         self.lock();
         defer self.mu.unlock();
         for (self.digest_entries.items) |*e| {
-            if (!e.key.eql(key)) continue;
+            if (!e.key.eql(key) or !std.mem.eql(u8, e.tenant_id, tenant_id)) continue;
             self.clock += 1;
             e.last_used = self.clock;
             self.stats.digest_hits += 1;
@@ -269,10 +922,18 @@ const PageAdmissionCache = struct {
         return null;
     }
 
-    fn insertDigest(self: *PageAdmissionCache, key: DigestCacheKey, src: *const page_mod.StagedHydration) void {
-        const bytes = src.estimateMemoryBytes();
+    fn insertDigest(
+        self: *PageAdmissionCache,
+        key: DigestCacheKey,
+        tenant_id: []const u8,
+        src: *const page_mod.StagedHydration,
+    ) void {
+        const bytes = src.estimateMemoryBytes() +| tenant_id.len;
         if (bytes == 0 or bytes > DEFAULT_ADMISSION_CACHE_MAX_BYTES) return;
         const a = std.heap.c_allocator;
+        const tenant_dup = a.dupe(u8, tenant_id) catch return;
+        var tenant_owned = true;
+        defer if (tenant_owned) a.free(tenant_dup);
         var cloned = src.clone(a) catch return;
         var stored = false;
         defer if (!stored) cloned.deinit();
@@ -280,8 +941,9 @@ const PageAdmissionCache = struct {
         self.lock();
         defer self.mu.unlock();
         for (self.digest_entries.items, 0..) |*e, idx| {
-            if (e.key.eql(&key)) {
+            if (e.key.eql(&key) and std.mem.eql(u8, e.tenant_id, tenant_id)) {
                 self.digest_bytes -|= e.bytes;
+                a.free(e.tenant_id);
                 e.staged.deinit();
                 _ = self.digest_entries.orderedRemove(idx);
                 break;
@@ -298,16 +960,19 @@ const PageAdmissionCache = struct {
             }
             var victim = self.digest_entries.orderedRemove(oldest_idx);
             self.digest_bytes -|= victim.bytes;
+            a.free(victim.tenant_id);
             victim.staged.deinit();
         }
         self.clock += 1;
         self.digest_entries.append(a, .{
             .key = key,
+            .tenant_id = tenant_dup,
             .staged = cloned,
             .bytes = bytes,
             .last_used = self.clock,
         }) catch return;
         self.digest_bytes += bytes;
+        tenant_owned = false;
         stored = true;
     }
 
@@ -315,12 +980,15 @@ const PageAdmissionCache = struct {
         self: *PageAdmissionCache,
         allocator: std.mem.Allocator,
         key: *const ImmutableCacheKey,
+        tenant_id: []const u8,
         req_path: []const u8,
     ) !?struct { prov: CachedProvenance, staged: page_mod.StagedHydration } {
         self.lock();
         defer self.mu.unlock();
         for (self.immutable_entries.items) |*e| {
-            if (!e.key.eql(key) or !std.mem.eql(u8, e.req_path, req_path)) continue;
+            if (!e.key.eql(key) or
+                !std.mem.eql(u8, e.tenant_id, tenant_id) or
+                !std.mem.eql(u8, e.req_path, req_path)) continue;
             self.clock += 1;
             e.last_used = self.clock;
             self.stats.immutable_hits += 1;
@@ -335,13 +1003,17 @@ const PageAdmissionCache = struct {
     fn insertImmutable(
         self: *PageAdmissionCache,
         key: ImmutableCacheKey,
+        tenant_id: []const u8,
         req_path: []const u8,
         prov: CachedProvenance,
         src: *const page_mod.StagedHydration,
     ) void {
-        const bytes = src.estimateMemoryBytes() +| req_path.len;
+        const bytes = src.estimateMemoryBytes() +| tenant_id.len +| req_path.len;
         if (bytes == 0 or bytes > DEFAULT_ADMISSION_CACHE_MAX_BYTES) return;
         const a = std.heap.c_allocator;
+        const tenant_dup = a.dupe(u8, tenant_id) catch return;
+        var tenant_owned = true;
+        defer if (tenant_owned) a.free(tenant_dup);
         const path_dup = a.dupe(u8, req_path) catch return;
         var path_owned = true;
         defer if (path_owned) a.free(path_dup);
@@ -353,8 +1025,12 @@ const PageAdmissionCache = struct {
         defer self.mu.unlock();
         if (key.generation != self.immutable_generation) return;
         for (self.immutable_entries.items, 0..) |*e, idx| {
-            if (e.key.eql(&key) and std.mem.eql(u8, e.req_path, req_path)) {
+            if (e.key.eql(&key) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.req_path, req_path))
+            {
                 self.immutable_bytes -|= e.bytes;
+                a.free(e.tenant_id);
                 a.free(e.req_path);
                 e.staged.deinit();
                 _ = self.immutable_entries.orderedRemove(idx);
@@ -372,12 +1048,14 @@ const PageAdmissionCache = struct {
             }
             var victim = self.immutable_entries.orderedRemove(oldest_idx);
             self.immutable_bytes -|= victim.bytes;
+            a.free(victim.tenant_id);
             a.free(victim.req_path);
             victim.staged.deinit();
         }
         self.clock += 1;
         self.immutable_entries.append(a, .{
             .key = key,
+            .tenant_id = tenant_dup,
             .req_path = path_dup,
             .prov = prov,
             .staged = cloned,
@@ -385,34 +1063,54 @@ const PageAdmissionCache = struct {
             .last_used = self.clock,
         }) catch return;
         self.immutable_bytes += bytes;
+        tenant_owned = false;
         path_owned = false;
         stored = true;
     }
 
-    fn invalidateImmutable(self: *PageAdmissionCache) void {
+    pub fn invalidateImmutable(self: *PageAdmissionCache) void {
         const a = std.heap.c_allocator;
         self.lock();
         defer self.mu.unlock();
         self.immutable_generation +%= 1;
         if (self.immutable_generation == 0) self.immutable_generation = 1;
         for (self.immutable_entries.items) |*e| {
+            a.free(e.tenant_id);
             a.free(e.req_path);
             e.staged.deinit();
         }
         self.immutable_entries.clearAndFree(a);
         self.immutable_bytes = 0;
+        for (self.path_meta_lru.items) |*e| {
+            a.free(e.tenant_id);
+            a.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearAndFree(a);
+        self.path_meta_bytes = 0;
     }
 
-    fn clearAll(self: *PageAdmissionCache) void {
+    pub fn clearAll(self: *PageAdmissionCache) void {
         const a = std.heap.c_allocator;
         self.lock();
         defer self.mu.unlock();
         self.immutable_generation +%= 1;
         if (self.immutable_generation == 0) self.immutable_generation = 1;
-        for (self.digest_entries.items) |*e| e.staged.deinit();
+        for (self.path_meta_lru.items) |*e| {
+            a.free(e.tenant_id);
+            a.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearAndFree(a);
+        self.path_meta_bytes = 0;
+        for (self.digest_entries.items) |*e| {
+            a.free(e.tenant_id);
+            e.staged.deinit();
+        }
         self.digest_entries.clearAndFree(a);
         self.digest_bytes = 0;
         for (self.immutable_entries.items) |*e| {
+            a.free(e.tenant_id);
             a.free(e.req_path);
             e.staged.deinit();
         }
@@ -421,10 +1119,12 @@ const PageAdmissionCache = struct {
         self.stats = .{};
     }
 
-    fn snapshotStats(self: *PageAdmissionCache) AdmissionCacheStats {
+    pub fn snapshotStats(self: *PageAdmissionCache) AdmissionCacheStats {
         self.lock();
         defer self.mu.unlock();
-        return self.stats;
+        var s = self.stats;
+        s.path_meta_entries = self.path_meta_lru.items.len;
+        return s;
     }
 
     fn noteDiskRead(self: *PageAdmissionCache) void {
@@ -450,6 +1150,18 @@ var g_admission_cache: PageAdmissionCache = .{};
 
 pub fn invalidateImmutableCache() void {
     g_admission_cache.invalidateImmutable();
+}
+
+pub fn invalidatePathMetaCache() void {
+    g_admission_cache.invalidatePathMeta();
+}
+
+pub fn invalidatePathMetaForTenant(tenant_id: []const u8) void {
+    g_admission_cache.invalidatePathMetaForTenant(tenant_id);
+}
+
+pub fn invalidatePathMetaForPath(page_path: []const u8) void {
+    g_admission_cache.invalidatePathMetaForPath(page_path);
 }
 
 pub fn clearAdmissionCaches() void {
@@ -518,14 +1230,50 @@ fn computeGeometryHash(geo: *const page_mod.ModelGeometry) u64 {
     return h.final();
 }
 
-fn hashAllowedDirs(dirs: []const []const u8) u64 {
-    var h = std.hash.Wyhash.init(0x5355_5348_4944_4952);
-    hashU64(&h, dirs.len);
-    for (dirs) |d| {
-        hashU64(&h, d.len);
-        h.update(d);
+fn computePolicyDigest(policy: security.Policy, eff_max_blob: usize, eff_max_decoded: usize) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("mongrelkv:sushi_policy_v2:");
+    var buf8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf8, policy.allowed_dirs.len, .little);
+    hasher.update(&buf8);
+    for (policy.allowed_dirs) |d| {
+        std.mem.writeInt(u64, &buf8, d.len, .little);
+        hasher.update(&buf8);
+        hasher.update(d);
     }
-    return h.final();
+    if (policy.hmac_key) |k| {
+        hasher.update(&.{1});
+        std.mem.writeInt(u64, &buf8, k.len, .little);
+        hasher.update(&buf8);
+        hasher.update(k);
+    } else {
+        hasher.update(&.{0});
+    }
+    hasher.update(&.{ @intFromBool(policy.require_hmac), @intFromBool(policy.allow_inline_pages) });
+    std.mem.writeInt(u64, &buf8, eff_max_blob, .little);
+    hasher.update(&buf8);
+    std.mem.writeInt(u64, &buf8, policy.max_manifest_bytes, .little);
+    hasher.update(&buf8);
+    std.mem.writeInt(u64, &buf8, eff_max_decoded, .little);
+    hasher.update(&buf8);
+    for ([_]?[]const u8{
+        policy.expected_model_fingerprint,
+        policy.expected_tokenizer_fingerprint,
+        policy.expected_adapter_fingerprint,
+        policy.expected_prefix_token_sha256,
+    }) |opt| {
+        if (opt) |s| {
+            hasher.update(&.{1});
+            std.mem.writeInt(u64, &buf8, s.len, .little);
+            hasher.update(&buf8);
+            hasher.update(s);
+        } else {
+            hasher.update(&.{0});
+        }
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
 }
 
 /// Re-enforce EVERY per-request security, provenance, and temporal invariant on an immutable cache hit.
@@ -594,7 +1342,27 @@ pub const Rejection = struct {
     status: []const u8 = "400 Bad Request",
     code: u32 = 400,
     msg: []const u8,
+    detail_buf: [384]u8 = undefined,
+    detail_len: u16 = 0,
+    ceiling: ?security.ByteCeilingExceeded = null,
+
+    pub fn message(self: *const Rejection) []const u8 {
+        return if (self.detail_len > 0) self.detail_buf[0..self.detail_len] else self.msg;
+    }
 };
+
+pub fn ceilingRejection(info: security.ByteCeilingExceeded) Rejection {
+    var rej: Rejection = .{
+        .msg = switch (info.kind) {
+            .blob => "MongrelKV serialized page exceeds MONGRELKV_MAX_BLOB_BYTES ceiling",
+            .decoded => "MongrelKV expanded FP32 page size exceeds MONGRELKV_MAX_DECODED_BYTES ceiling",
+        },
+        .ceiling = info,
+    };
+    const formatted = info.formatMessage(&rej.detail_buf);
+    rej.detail_len = @intCast(formatted.len);
+    return rej;
+}
 
 /// Ownership-tracked staged page + scheduler-pinned integrity digests carried from HTTP validation to the scheduler slot.
 pub const PreparedRequest = struct {
@@ -602,6 +1370,9 @@ pub const PreparedRequest = struct {
     staged: page_mod.StagedHydration,
     pinned_sha256: [64]u8,
     pinned_crc32: u32,
+    stat_path_hit: bool = false,
+    digest_cache_hit: bool = false,
+    immutable_cache_hit: bool = false,
 
     pub fn deinit(self: *PreparedRequest) void {
         const a = self.allocator;
@@ -691,6 +1462,60 @@ pub fn prepareForRequest(
     is_completions: bool,
     out_prepared: *?*PreparedRequest,
 ) ?Rejection {
+    return prepareForRequestWithProbe(
+        allocator,
+        root,
+        launch_cfg,
+        geo,
+        model_dir,
+        has_media,
+        is_completions,
+        null,
+        out_prepared,
+    );
+}
+
+/// Fail-closed validation and Phase-1 staging with an optional `HydratedResidencyProbe`
+/// enabling the TOCTOU-safe stat-verified hydrated-first fast path.
+pub fn prepareForRequestWithProbe(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    launch_cfg: ?*const LaunchConfig,
+    geo: *const page_mod.ModelGeometry,
+    model_dir: ?[]const u8,
+    has_media: bool,
+    is_completions: bool,
+    probe: ?HydratedResidencyProbe,
+    out_prepared: *?*PreparedRequest,
+) ?Rejection {
+    return prepareForRequestWithCacheAndProbe(
+        &g_admission_cache,
+        allocator,
+        root,
+        launch_cfg,
+        geo,
+        model_dir,
+        has_media,
+        is_completions,
+        probe,
+        out_prepared,
+    );
+}
+
+/// Fail-closed validation and Phase-1 staging backed by an explicit caller-owned
+/// (or cross-unit `SharedOwned`) `PageAdmissionCache` and optional `HydratedResidencyProbe`.
+pub fn prepareForRequestWithCacheAndProbe(
+    cache: *PageAdmissionCache,
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    launch_cfg: ?*const LaunchConfig,
+    geo: *const page_mod.ModelGeometry,
+    model_dir: ?[]const u8,
+    has_media: bool,
+    is_completions: bool,
+    probe: ?HydratedResidencyProbe,
+    out_prepared: *?*PreparedRequest,
+) ?Rejection {
     out_prepared.* = null;
 
     const req_page = root.get("mongrel_kv_page");
@@ -748,6 +1573,14 @@ pub fn prepareForRequest(
         .expected_base_fingerprint = lc.expected_base_fingerprint,
         .current_unix_ts = lc.current_unix_ts,
     } else .{};
+
+    // Fail closed immediately on invalid MONGRELKV_MAX_BLOB_BYTES / MONGRELKV_MAX_DECODED_BYTES env overrides.
+    const eff_max_blob = security.resolveMaxBlobBytes(policy.max_page_bytes) catch |err| {
+        return .{ .msg = securityErrorMessage(err) };
+    };
+    const eff_max_decoded = security.resolveMaxDecodedBytes(null) catch |err| {
+        return .{ .msg = securityErrorMessage(err) };
+    };
 
     var req_sys_norm: ?[64]u8 = null;
     if (req_sys_sha) |sv| {
@@ -822,56 +1655,148 @@ pub fn prepareForRequest(
         return .{ .msg = "MongrelKV system_prompt_sha256 binding is unsupported on /v1/completions" };
     }
 
-    const immutable_cache_on = if (launch_cfg) |lc| lc.immutable_page_cache else false;
+    const strict_disk_reverify = effectiveStrictDiskReverify(launch_cfg);
+    const immutable_cache_on = (if (launch_cfg) |lc| lc.immutable_page_cache else false) and !strict_disk_reverify;
     const geo_hash = computeGeometryHash(geo);
     const tenant_hash = std.hash.Wyhash.hash(0x5355_5348_4954_4e54, tenant_id);
+    const policy_digest = computePolicyDigest(policy, eff_max_blob, eff_max_decoded);
 
-    // Opt-in immutable path cache (disabled by default): skips confined disk read + SHA-256 on
-    // warm hits while re-enforcing every per-request security, provenance, and temporal invariant.
     var imm_key_opt: ?ImmutableCacheKey = null;
-    if (immutable_cache_on) if (req_page) |pv| {
+    if (req_page) |pv| {
         if (pv != .string or pv.string.len == 0) {
             return .{ .msg = "'mongrel_kv_page' must be a non-empty string" };
         }
-        const hmac_hash: u64 = if (policy.hmac_key) |k| std.hash.Wyhash.hash(0x5355_5348_4948_4d43, k) else 0;
-        const imm_key: ImmutableCacheKey = .{
-            .path_hash = std.hash.Wyhash.hash(0x5355_5348_4950_4154, pv.string),
-            .path_len = pv.string.len,
-            .allowed_dirs_hash = hashAllowedDirs(policy.allowed_dirs),
-            .hmac_key_hash = hmac_hash,
-            .geo_hash = geo_hash,
-            .pos_offset = pos_offset,
-            .tenant_hash = tenant_hash,
-            .generation = g_admission_cache.currentImmutableGeneration(),
-        };
-        imm_key_opt = imm_key;
-        const hit_opt = g_admission_cache.lookupImmutableClone(allocator, &imm_key, pv.string) catch
-            return .{ .msg = "Out of memory staging MongrelKV page" };
-        if (hit_opt) |hit_val| {
-            var staged_hit = hit_val.staged;
-            errdefer staged_hit.deinit();
-            if (verifyCachedProvenance(allocator, &hit_val.prov, policy, root, is_completions)) |rej| {
-                staged_hit.deinit();
-                return rej;
-            }
-            const prep = allocator.create(PreparedRequest) catch return .{ .msg = "Out of memory staging MongrelKV page" };
-            prep.* = .{
-                .allocator = allocator,
-                .staged = staged_hit,
-                .pinned_sha256 = hit_val.prov.sha256_hex,
-                .pinned_crc32 = hit_val.prov.crc32,
-            };
-            out_prepared.* = prep;
-            return null;
-        }
-    };
+        const page_path = pv.string;
 
-    var verified = if (req_page) |pv| blk: {
-        if (pv != .string or pv.string.len == 0) {
-            return .{ .msg = "'mongrel_kv_page' must be a non-empty string" };
+        if (immutable_cache_on) {
+            // Opt-in immutable path cache (disabled by default): skips confined disk read + SHA-256 on
+            // warm hits while re-enforcing every per-request security, provenance, and temporal invariant.
+            const imm_key: ImmutableCacheKey = .{
+                .path_hash = std.hash.Wyhash.hash(0x5355_5348_4950_4154, page_path),
+                .path_len = page_path.len,
+                .policy_digest = policy_digest,
+                .geo_hash = geo_hash,
+                .pos_offset = pos_offset,
+                .tenant_hash = tenant_hash,
+                .generation = cache.currentImmutableGeneration(),
+            };
+            imm_key_opt = imm_key;
+            const hit_opt = cache.lookupImmutableClone(allocator, &imm_key, tenant_id, page_path) catch
+                return .{ .msg = "Out of memory staging MongrelKV page" };
+            if (hit_opt) |hit_val| {
+                var staged_hit = hit_val.staged;
+                var staged_hit_owned = true;
+                defer if (staged_hit_owned) staged_hit.deinit();
+                if (verifyCachedProvenance(allocator, &hit_val.prov, policy, root, is_completions)) |rej| {
+                    return rej;
+                }
+                if (has_media and (hit_val.prov.captured_token_origin != 0 or staged_hit.format != .mkkv)) {
+                    return .{ .msg = "Hybrid state pages or non-zero captured_token_origin are not supported with multimodal inputs" };
+                }
+                const prep = allocator.create(PreparedRequest) catch return .{ .msg = "Out of memory staging MongrelKV page" };
+                staged_hit_owned = false;
+                prep.* = .{
+                    .allocator = allocator,
+                    .staged = staged_hit,
+                    .pinned_sha256 = hit_val.prov.sha256_hex,
+                    .pinned_crc32 = hit_val.prov.crc32,
+                    .immutable_cache_hit = true,
+                };
+                out_prepared.* = prep;
+                return null;
+            }
+        } else if (!strict_disk_reverify and probe != null) {
+            // TOCTOU-safe stat-verified hydrated-first fast path:
+            // open & fstat confined fd (O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_ISREG) and verify
+            // (dev, ino, size, mtime, ctime) against path_meta_lru + hydrated residency BEFORE
+            // reading, hashing, or decoding page bytes.
+            var stat_ceiling: security.ByteCeilingExceeded = .{
+                .kind = .blob,
+                .required_bytes = 0,
+                .limit_bytes = 0,
+                .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+            };
+            const current_bundle_id = security.statConfinedBundle(allocator, page_path, policy, &stat_ceiling) catch |err| {
+                if (err == error.SizeLimitExceeded and stat_ceiling.required_bytes > 0) {
+                    return ceilingRejection(stat_ceiling);
+                }
+                return .{ .msg = securityErrorMessage(err) };
+            };
+            const lookup = cache.lookupPathMetaStatVerified(
+                allocator,
+                tenant_id,
+                page_path,
+                policy_digest,
+                geo_hash,
+                pos_offset,
+                current_bundle_id,
+            ) catch return .{ .msg = "Out of memory looking up MongrelKV path metadata cache" };
+            switch (lookup) {
+                .hit => |hit_sum| {
+                    var cand = hit_sum;
+                    defer cand.deinit();
+
+                    const cand_prov = cand.toCachedProvenance();
+                    if (verifyCachedProvenance(allocator, &cand_prov, policy, root, is_completions)) |rej| {
+                        return rej;
+                    }
+                    if (has_media and (cand.captured_token_origin != 0 or cand.format != .mkkv)) {
+                        return .{ .msg = "Hybrid state pages or non-zero captured_token_origin are not supported with multimodal inputs" };
+                    }
+                    const target: HydratedProbeTarget = .{
+                        .format = cand.format,
+                        .isolation_salt = cand.isolation_salt,
+                        .page_sha256 = cand.page_sha256,
+                        .page_crc32 = cand.page_crc32,
+                        .pos_offset = cand.pos_offset,
+                        .captured_token_origin = cand.captured_token_origin,
+                    };
+                    if (probe.?.acquire(&target)) |lease_val| {
+                        var lease = lease_val;
+                        var lease_owned = true;
+                        defer if (lease_owned) lease.release();
+
+                        var staged_meta = cand.toMetadataOnlyStaged(allocator) catch
+                            return .{ .msg = "Out of memory staging MongrelKV metadata" };
+                        staged_meta.residency_lease = lease;
+                        lease_owned = false;
+                        var staged_meta_owned = true;
+                        defer if (staged_meta_owned) staged_meta.deinit();
+
+                        const prep = allocator.create(PreparedRequest) catch return .{ .msg = "Out of memory staging MongrelKV page" };
+                        staged_meta_owned = false;
+                        prep.* = .{
+                            .allocator = allocator,
+                            .staged = staged_meta,
+                            .pinned_sha256 = cand.page_sha256,
+                            .pinned_crc32 = cand.page_crc32,
+                            .stat_path_hit = true,
+                        };
+                        cache.recordStatPathHit();
+                        out_prepared.* = prep;
+                        return null;
+                    } else {
+                        cache.evictPathMeta(tenant_id, page_path, policy_digest, geo_hash, pos_offset);
+                        cache.recordStatPathMiss();
+                    }
+                },
+                .stale_evicted, .miss => {},
+            }
         }
-        g_admission_cache.noteDiskRead();
-        break :blk security.loadConfinedPage(allocator, pv.string, policy) catch |err| {
+    }
+
+    var load_ceiling: security.ByteCeilingExceeded = .{
+        .kind = .blob,
+        .required_bytes = 0,
+        .limit_bytes = 0,
+        .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+    };
+    var verified = if (req_page) |pv| blk: {
+        cache.noteDiskRead();
+        break :blk security.loadConfinedPageWithCeiling(allocator, pv.string, policy, &load_ceiling) catch |err| {
+            if (err == error.SizeLimitExceeded and load_ceiling.required_bytes > 0) {
+                return ceilingRejection(load_ceiling);
+            }
             return .{ .msg = securityErrorMessage(err) };
         };
     } else blk: {
@@ -883,7 +1808,10 @@ pub fn prepareForRequest(
             .string => |s| s,
             else => return .{ .msg = "'mongrel_kv_manifest_json' must be a JSON string" },
         } else null;
-        break :blk security.loadInlinePageBase64(allocator, bv.string, mjson, null, policy) catch |err| {
+        break :blk security.loadInlinePageBase64WithCeiling(allocator, bv.string, mjson, null, policy, &load_ceiling) catch |err| {
+            if (err == error.SizeLimitExceeded and load_ceiling.required_bytes > 0) {
+                return ceilingRejection(load_ceiling);
+            }
             return .{ .msg = securityErrorMessage(err) };
         };
     };
@@ -917,46 +1845,78 @@ pub fn prepareForRequest(
         .geo_hash = geo_hash,
         .pos_offset = pos_offset,
         .captured_token_origin = verified.captured_token_origin,
+        .max_decoded_bytes = eff_max_decoded,
         .tenant_hash = tenant_hash,
     };
 
-    var staged = if (g_admission_cache.lookupDigestClone(allocator, &digest_key) catch
-        return .{ .msg = "Out of memory staging MongrelKV page" }) |cached_staged|
-        cached_staged
-    else blk: {
-        g_admission_cache.noteStageMiss();
+    var digest_hit = false;
+    var staged = if (cache.lookupDigestClone(allocator, &digest_key, tenant_id) catch
+        return .{ .msg = "Out of memory staging MongrelKV page" }) |cached_staged| blk: {
+        digest_hit = true;
+        break :blk cached_staged;
+    } else blk: {
+        cache.noteStageMiss();
+        var stage_ceiling: security.ByteCeilingExceeded = .{
+            .kind = .decoded,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+        };
         const fresh = page_mod.stageVerifiedPage(allocator, &verified, geo, .{
             .pos_offset = pos_offset,
             .tenant_id = tenant_id,
+            .max_blob_bytes = eff_max_blob,
+            .max_decoded_bytes = eff_max_decoded,
+            .ceiling_error = &stage_ceiling,
         }) catch |err| {
+            if ((err == error.BlobSizeLimitExceeded or err == error.DecodedSizeLimitExceeded) and stage_ceiling.required_bytes > 0) {
+                return ceilingRejection(stage_ceiling);
+            }
             return .{ .msg = hydrateErrorMessage(err) };
         };
-        g_admission_cache.insertDigest(digest_key, &fresh);
+        cache.insertDigest(digest_key, tenant_id, &fresh);
         break :blk fresh;
     };
-    errdefer staged.deinit();
+    var staged_owned = true;
+    defer if (staged_owned) staged.deinit();
 
-    if (imm_key_opt) |imm_key| if (req_page) |pv| {
-        const prov: CachedProvenance = .{
-            .has_manifest = verified.has_manifest,
-            .crc32 = verified.crc32,
-            .sha256_hex = verified.sha256_hex,
-            .system_prompt_sha256 = verified.system_prompt_sha256,
-            .vo_basis_sha256 = verified.vo_basis_sha256,
-            .is_oscar_rv_folded = verified.is_oscar_rv_folded,
-            .captured_token_origin = verified.captured_token_origin,
-            .valid_from_ts = verified.valid_from_ts,
-            .valid_to_ts = verified.valid_to_ts,
-        };
-        g_admission_cache.insertImmutable(imm_key, pv.string, prov, &staged);
-    };
+    if (has_media and (verified.captured_token_origin != 0 or staged.format != .mkkv)) {
+        return .{ .msg = "Hybrid state pages or non-zero captured_token_origin are not supported with multimodal inputs" };
+    }
+
+    if (req_page) |pv| {
+        if (imm_key_opt) |imm_key| {
+            const prov: CachedProvenance = .{
+                .has_manifest = verified.has_manifest,
+                .crc32 = verified.crc32,
+                .sha256_hex = verified.sha256_hex,
+                .system_prompt_sha256 = verified.system_prompt_sha256,
+                .vo_basis_sha256 = verified.vo_basis_sha256,
+                .is_oscar_rv_folded = verified.is_oscar_rv_folded,
+                .captured_token_origin = verified.captured_token_origin,
+                .valid_from_ts = verified.valid_from_ts,
+                .valid_to_ts = verified.valid_to_ts,
+            };
+            cache.insertImmutable(imm_key, tenant_id, pv.string, prov, &staged);
+        } else if (!strict_disk_reverify) {
+            if (verified.stable_bundle_id) |stable_id| {
+                if (VerifiedPageSummary.fromStagedAndVerified(allocator, &staged, &verified)) |sum_val| {
+                    var sum = sum_val;
+                    defer sum.deinit();
+                    cache.putPathMeta(tenant_id, pv.string, policy_digest, geo_hash, pos_offset, stable_id, &sum);
+                } else |_| {}
+            }
+        }
+    }
 
     const prep = allocator.create(PreparedRequest) catch return .{ .msg = "Out of memory staging MongrelKV page" };
+    staged_owned = false;
     prep.* = .{
         .allocator = allocator,
         .staged = staged,
         .pinned_sha256 = verified.sha256_hex,
         .pinned_crc32 = verified.crc32,
+        .digest_cache_hit = digest_hit,
     };
     out_prepared.* = prep;
     return null;
@@ -968,7 +1928,8 @@ pub fn securityErrorMessage(err: security.SecurityError) []const u8 {
         error.InlineLoadingDisabled => "Inline MongrelKV pages are disabled; start server with --enable-mongrel-kv-inline",
         error.InvalidPath, error.PathEscapesAllowlist => "MongrelKV page path rejected by confined path security policy",
         error.FileReadFailed => "MongrelKV page file could not be read",
-        error.SizeLimitExceeded => "MongrelKV page or manifest exceeds the 256 MiB / 4 MiB ceiling",
+        error.SizeLimitExceeded => "MongrelKV page or manifest exceeds the configured blob (MONGRELKV_MAX_BLOB_BYTES) or 4 MiB manifest ceiling",
+        error.InvalidByteLimitEnv => "Invalid MONGRELKV_MAX_BLOB_BYTES or MONGRELKV_MAX_DECODED_BYTES environment variable (must be a positive integer within hard cap)",
         error.InvalidManifestJson => "MongrelKV companion manifest JSON is malformed",
         error.InvalidHmacKey => "MongrelKV manifest HMAC key is invalid or empty",
         error.ManifestHmacMismatch => "MongrelKV manifest HMAC-SHA256 verification failed",
@@ -996,6 +1957,9 @@ pub fn hydrateErrorMessage(err: page_mod.HydrateError) []const u8 {
     return switch (err) {
         error.UnknownMagic => "MongrelKV page has unknown binary magic (expected MKKV, MHSP, or CHSP)",
         error.DecodeFailed => "MongrelKV binary page failed fail-closed wire decoding",
+        error.BlobSizeLimitExceeded => "MongrelKV serialized page exceeds MONGRELKV_MAX_BLOB_BYTES ceiling",
+        error.DecodedSizeLimitExceeded => "MongrelKV expanded FP32 page size exceeds MONGRELKV_MAX_DECODED_BYTES ceiling",
+        error.InvalidByteLimitEnv => "Invalid MONGRELKV_MAX_BLOB_BYTES or MONGRELKV_MAX_DECODED_BYTES environment variable (must be a positive integer within hard cap)",
         error.NonFiniteValue => "MongrelKV page contains non-finite (NaN or Inf) tensor values",
         error.UnsupportedArchitecture => "MongrelKV page format is unsupported by the loaded model architecture",
         error.UnsupportedPosOffset => "Requested mongrel_kv_pos_offset is unsupported for this page scope or format",

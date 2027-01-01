@@ -21,6 +21,7 @@ const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const mongrelkv = @import("mongrelkv/root.zig");
 const mongrelkv_geometry = @import("mongrelkv_geometry.zig");
+const mongrelkv_shared = @import("mongrelkv_shared.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
@@ -99,8 +100,87 @@ pub fn resolveMongrelKv(
     var layer_buf: [128]mongrelkv.LayerSpec = undefined;
     const geo = mongrelkv_geometry.fromModelConfig(cfg, &layer_buf);
     const model_dir: ?[]const u8 = if (lm.path.len > 0) lm.path else null;
-    if (mongrelkv.request.prepareForRequest(allocator, root, stream.mongrel_kv_cfg, &geo, model_dir, false, is_completions, &stream.mongrel_kv)) |rej| {
-        try sendInvalidRequest(allocator, stream, is_anthropic, rej.msg);
+
+    const arch_handle = @import("arch/handle.zig");
+    const ProbeCtx = struct {
+        registry: *mongrelkv.HydratedResidencyRegistry,
+        model_ptr: usize,
+        kv_dtype_id: u32,
+        ssm_dtype_mhsp: u32,
+        ssm_dtype_other: u32,
+
+        fn makeKey(self: *const @This(), target: *const mongrelkv.HydratedProbeTarget) mongrelkv.HydratedResidencyKey {
+            return .{
+                .model_ptr = self.model_ptr,
+                .isolation_salt = target.isolation_salt,
+                .page_sha256 = target.page_sha256,
+                .page_crc32 = target.page_crc32,
+                .pos_offset = target.pos_offset,
+                .captured_token_origin = target.captured_token_origin,
+                .kv_dtype_id = self.kv_dtype_id,
+                .ssm_dtype_id = if (target.format == .mhsp) self.ssm_dtype_mhsp else self.ssm_dtype_other,
+            };
+        }
+
+        fn isResident(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            return self.registry.contains(&key);
+        }
+
+        fn releaseLease(raw_reg: *anyopaque, key: *const mongrelkv.HydratedResidencyKey, generation: u64) void {
+            const reg: *mongrelkv.HydratedResidencyRegistry = @ptrCast(@alignCast(raw_reg));
+            reg.releasePin(key, generation);
+        }
+
+        fn acquireLease(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) ?mongrelkv.HydratedResidencyLease {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            const gen = self.registry.tryPin(&key) orelse return null;
+            return .{
+                .ctx = self.registry,
+                .release_fn = releaseLease,
+                .key = key,
+                .generation = gen,
+            };
+        }
+    };
+    const probe_ctx: ProbeCtx = if (lm.handle) |h| blk: {
+        const xfm = arch_handle.trunk(h);
+        const act_dt = xfm.actDtype();
+        break :blk .{
+            .registry = mongrelkv_shared.hydratedRegistry(),
+            .model_ptr = @intFromPtr(xfm),
+            .kv_dtype_id = @intCast(@intFromEnum(act_dt)),
+            .ssm_dtype_mhsp = @intCast(@intFromEnum(xfm.config.gdnStateDtype())),
+            .ssm_dtype_other = @intCast(@intFromEnum(@as(@TypeOf(act_dt), .float32))),
+        };
+    } else .{
+        .registry = mongrelkv_shared.hydratedRegistry(),
+        .model_ptr = 0,
+        .kv_dtype_id = 0,
+        .ssm_dtype_mhsp = 0,
+        .ssm_dtype_other = 0,
+    };
+    const probe: ?mongrelkv.HydratedResidencyProbe = if (lm.handle != null) .{
+        .ctx = &probe_ctx,
+        .is_resident_fn = ProbeCtx.isResident,
+        .acquire_lease_fn = ProbeCtx.acquireLease,
+    } else null;
+
+    if (mongrelkv.request.prepareForRequestWithCacheAndProbe(
+        mongrelkv_shared.admissionCache(),
+        allocator,
+        root,
+        stream.mongrel_kv_cfg,
+        &geo,
+        model_dir,
+        false,
+        is_completions,
+        probe,
+        &stream.mongrel_kv,
+    )) |rej| {
+        try sendInvalidRequest(allocator, stream, is_anthropic, rej.message());
         return false;
     }
     return true;
