@@ -10,8 +10,8 @@
     },
     .dependencies = .{
         .mongrelkv = .{
-            .url = "git+https://github.com/visorcraft/MongrelKV.git#32055651dee1cbd1549d876656e5ef5a449c1d42",
-            .hash = "N-V-__8AABr0KADcLwudyt8oZ6O2lFmq1zBjG46v5PyoVxZJ",
+            .url = "git+https://github.com/visorcraft/MongrelKV.git#7b406847234f93104e4c84b1ce19ec826cf6276f",
+            .hash = "N-V-__8AALxINgC73q-KeWLaaFLRt01W907SQolhGTfEc7VB",
         },
     },
 }
