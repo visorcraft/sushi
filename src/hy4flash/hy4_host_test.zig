@@ -2005,3 +2005,227 @@ test "hy4 packed prefill: rollbackRows clears appended spans and preserves prior
     try testing.expectEqual(@as(usize, 0), r1.n_spans);
     try testing.expectEqual(@as(usize, 0), r1.spans[0].len);
 }
+
+test "hy4 KV reserve bounds prompt slack and steps past decode boundaries" {
+    const kv = @import("hy4_kv.zig");
+    try testing.expectEqual(612, kv.initialReserveGoal(100, 1_000_100));
+    try testing.expectEqual(100_512, kv.initialReserveGoal(100_000, 1_100_000));
+    try testing.expectEqual(124, kv.initialReserveGoal(100, 124));
+    try testing.expectEqual(612, kv.initialReserveGoal(100, 1000));
+    try testing.expectEqual(0, kv.incrementalReserveGoal(0, 0, 0, 0));
+    try testing.expectEqual(0, kv.incrementalReserveGoal(0, 0, 1000, 0));
+    try testing.expectEqual(1024, kv.incrementalReserveGoal(64, 1, 0, 64));
+    try testing.expectEqual(4096, kv.incrementalReserveGoal(2048, 1, 0, 2048));
+    try testing.expectEqual(8192, kv.incrementalReserveGoal(4095, 1, 0, 4095));
+    try testing.expectEqual(69_632, kv.incrementalReserveGoal(65_536, 1, 1_000_000, 65_536));
+    try testing.expectEqual(4100, kv.incrementalReserveGoal(4096, 1, 4100, 4096));
+    try testing.expect(kv.incrementalReserveGoal(4096, 8, 4100, 4096) >= 4104);
+    try testing.expectEqual(std.math.maxInt(usize), kv.incrementalReserveGoal(std.math.maxInt(usize), 1, std.math.maxInt(usize), 0));
+}
+
+test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
+    const kv = @import("hy4_kv.zig");
+    const hm = @import("hy4_model.zig");
+    const store = @import("../row_store.zig");
+    const api = @import("../tensor/api.zig");
+    var c = try hy4_config.parseText(hy4_config.release_config);
+    c.layers = 1;
+    var m: hm.Model = .{
+        .gpa = testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .embed = api.none,
+        .lm_head = api.none,
+        .final_norm = api.none,
+        .head_mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none },
+    };
+    m.layers[0].indexer = std.mem.zeroes(@import("hy4_forward_types.zig").Indexer);
+    try m.setSeats(1);
+    defer testing.allocator.free(m.seats);
+    var r: hm.Request = .{};
+    m.takeSeat(&r, 0);
+    m.bind(&r);
+    try testing.expect(r.needsReserve(1));
+    try testing.expectEqual(1024, m.forwardReserveGoal(&r, 1_000_100, 100));
+    // Zero planes exercise real capacity transitions without creating tensors.
+    var rows = store.Store.init(&.{}, kv.rows_grow_div);
+    rows.cap = 8192;
+    rows.used = 512;
+    var pooled = rows;
+    pooled.used = 128;
+    r.state[0] = .{ .sparse = .{ .rows = rows, .pooled = pooled, .open_buf = api.none } };
+    r.pos = rows.used;
+    r.reach = 8192;
+    var history: [512]u32 = @splat(0);
+    r.history.items = &history;
+    // Missing point_fixed triggers needsReserve and preserves already-allocated reach without shrinking.
+    try testing.expect(r.needsReserve(512));
+    try testing.expectEqual(8192, m.forwardReserveGoal(&r, 1_000_100, 1));
+    for (&r.point_fixed) |*slot| slot[0][4] = api.none;
+    try testing.expectEqual(0, m.forwardReserveGoal(&r, 1_000_100, 1));
+    // Calling forwardReserveGoal with end_tokens=0 preserves prior end_bound.
+    try testing.expectEqual(1_000_100, r.end_bound);
+    try testing.expectEqual(0, m.forwardReserveGoal(&r, 0, 1));
+    try testing.expectEqual(1_000_100, r.end_bound);
+    try testing.expectEqual(8192, kv.minSparseRowCap(r.kvConst(), c.layers, &m.layers));
+    r.state[0].sparse.pooled.?.cap = 128;
+    try testing.expect(!r.needsReserve(515));
+    try testing.expect(r.needsReserve(516));
+    try testing.expect(r.needsReserve(8193));
+    // When keep_hidden is enabled, missing point_hidden or mark_fixed also triggers needsReserve.
+    m.keep_hidden = true;
+    r.hidden_fixed = api.none;
+    r.rows_streams = api.none;
+    r.mark_hidden = api.none;
+    r.key_journal[0] = api.none;
+    r.picks_fixed[0] = .{ api.none, api.none };
+    r.picks_rows[0] = .{ api.none, api.none };
+    try testing.expect(r.needsReserve(512));
+    for (&r.point_hidden) |*h| h.* = api.none;
+    try testing.expect(r.needsReserve(512));
+    r.mark_fixed[0][4] = api.none;
+    try testing.expect(!r.needsReserve(512));
+    r.hidden_fixed = null;
+    r.rows_streams = null;
+    r.mark_hidden = null;
+    r.key_journal[0] = null;
+    r.picks_fixed[0] = .{ null, null };
+    r.picks_rows[0] = .{ null, null };
+    r.point_hidden = @splat(null);
+    r.mark_fixed[0][4] = null;
+    m.keep_hidden = false;
+    r.point_take[0] = 1;
+    const point = kv.Point{ .pos = 256, .slot = 0, .take = 1 };
+    try m.rollbackPoint(&point, 300);
+    try testing.expectEqual(300, r.reach);
+    try testing.expect(!m.storesExceed(300));
+    try testing.expect(!r.needsReserve(300));
+    const prefix = @import("hy4_prefix.zig");
+    try prefix.reserveRequest(&m, 300, 1_000_000, 0);
+    try testing.expectEqual(812, r.reach);
+    try testing.expectEqual(1_000_300, r.end_bound);
+    try prefix.reserveRequest(&m, 100, 16, 8);
+    try testing.expectEqual(124, r.reach);
+    try testing.expectEqual(256, r.pos);
+    // Evicting a longer parked seat (pos=5000, cap=capBound(5000)) for a short prompt (500) must NOT
+    // grow the evicted seat to 5512; it records goal=1012 on reach so restoreBegin/rollback shrinks cleanly.
+    r.pos = 5000;
+    r.state[0].sparse.rows.?.used = 5000;
+    r.state[0].sparse.rows.?.cap = store.capBound(5000, kv.rows_grow_div);
+    r.state[0].sparse.pooled.?.used = 1250;
+    r.state[0].sparse.pooled.?.cap = store.capBound(1250, kv.rows_grow_div);
+    try prefix.reserveRequest(&m, 500, 1_000_000, 8);
+    try testing.expectEqual(1012, r.reach);
+    try testing.expectEqual(1_000_508, r.end_bound);
+    try testing.expectEqual(store.capBound(5000, kv.rows_grow_div), r.state[0].sparse.rows.?.cap);
+    r.pos = 256;
+    r.state[0].sparse.rows.?.used = 256;
+    r.state[0].sparse.rows.?.cap = 8192;
+    r.state[0].sparse.pooled.?.used = 64;
+    r.state[0].sparse.pooled.?.cap = 2048;
+    r.reach = 8192;
+    m.keep_hidden = true;
+    r.hidden_fixed = api.none;
+    r.rows_streams = api.none;
+    r.mark_hidden = api.none;
+    r.mark_fixed[0][4] = api.none;
+    r.key_journal[0] = api.none;
+    r.picks_fixed[0] = .{ api.none, api.none };
+    r.picks_rows[0] = .{ api.none, api.none };
+    for (&r.point_hidden) |*h| h.* = api.none;
+    r.point_take[9] = 7;
+    m.parkSeat(&r);
+    const parked = &m.seats[0].req;
+    try testing.expect(parked.holdsPoint(&point));
+    for (parked.point_fixed, parked.point_hidden, 0..) |slot, h, i| {
+        try testing.expectEqual(i == 0 or i == 9, slot[0][4] != null);
+        try testing.expectEqual(i == 0 or i == 9, h != null);
+    }
+    parked.releasePoint(&.{ .slot = 9, .take = 7, .pos = 256 });
+    m.trimReserve(parked);
+    try testing.expect(parked.point_fixed[9][0][4] == null and parked.point_hidden[9] == null);
+    try testing.expect(parked.point_fixed[0][0][4] != null);
+    try testing.expect(parked.hidden_fixed != null);
+    try testing.expect(parked.mark_hidden == null and parked.mark_fixed[0][4] == null);
+    try testing.expect(parked.rows_streams == null and parked.key_journal[0] == null);
+    try testing.expect(parked.picks_fixed[0][0] == null and parked.picks_rows[0][1] == null);
+    try testing.expectEqual(256, parked.reach);
+    try testing.expectEqual(store.capBound(256, kv.rows_grow_div), parked.state[0].sparse.rows.?.cap);
+    try testing.expectEqual(store.capBound(64, kv.rows_grow_div), parked.state[0].sparse.pooled.?.cap);
+
+    m.takeSeat(&r, 0);
+    try testing.expectEqual(@as(usize, 0), r.end_bound);
+    try testing.expect(r.needsReserve(256));
+    const HostBuffers = struct {
+        pub fn like(_: api.Arr, _: api.Stream) !api.Arr {
+            return api.none;
+        }
+        pub fn ring(_: []const c_int, _: api.Dtype, _: api.Stream) !api.Arr {
+            return api.none;
+        }
+    };
+    try kv.reserveFixed(HostBuffers, m.kvEnv(), r.kvMut());
+    try testing.expect(!r.needsReserve(256));
+    try testing.expect(r.holdsPoint(&point));
+    r.pos = 3;
+    r.state[0].sparse.rows.?.used = 3;
+    r.state[0].sparse.pooled.?.used = 0;
+    r.marked = true;
+    m.trimReserve(&r);
+    try testing.expect(r.state[0].sparse.pooled != null);
+    r.marked = false;
+    try testing.expect(m.parkSeatTrimmed(&r));
+    try testing.expect(parked.state[0].sparse.pooled == null);
+    m.takeSeat(&r, 0);
+    try testing.expect(!m.parkSeatTrimmed(&r));
+
+    const a = testing.allocator;
+    parked.history = .empty;
+    defer parked.history.deinit(a);
+    var live: prefix.Live = .{ .gpa = a };
+    defer live.deinit(a);
+    try parked.history.append(a, 42);
+    try live.tokens.append(a, 42);
+    parked.reset();
+    live.clear(&m);
+    try testing.expect(parked.history.capacity > 0 and live.tokens.capacity > 0);
+    try parked.history.ensureTotalCapacity(a, 65536);
+    try live.tokens.ensureTotalCapacity(a, 65536);
+    m.dropSeat(0);
+    live.clear(&m);
+    try testing.expectEqual(0, parked.history.capacity);
+    try testing.expectEqual(0, live.tokens.capacity);
+}
+
+test "hy4 follower drop drains once on the last removal and on bulk cleanup" {
+    const State = @import("hy4_state.zig").State;
+    const hm = @import("hy4_model.zig");
+    const Drain = struct {
+        var count: usize = 0;
+        fn run(_: ?*hm.Model) void {
+            count += 1;
+        }
+    };
+    Drain.count = 0;
+    const a = testing.allocator;
+    var st: State = .{};
+    defer st.follower_reqs.deinit(a);
+    defer st.clearFollowerReqs(a);
+    for (0..2) |i| {
+        const req = try a.create(hm.Request);
+        req.* = .{};
+        try st.follower_reqs.put(a, i, .{ .req = req });
+    }
+    st.removeFollowers(a, 1, Drain.run);
+    st.removeFollowers(a, 1, Drain.run);
+    try testing.expectEqual(0, Drain.count);
+    st.removeFollowers(a, 0, Drain.run);
+    st.removeFollowers(a, 0, Drain.run);
+    try testing.expectEqual(1, Drain.count);
+    const req = try a.create(hm.Request);
+    req.* = .{};
+    try st.follower_reqs.put(a, 2, .{ .req = req });
+    st.removeFollowers(a, null, Drain.run);
+    try testing.expectEqual(2, Drain.count);
+    try testing.expectEqual(0, st.follower_reqs.count());
+}

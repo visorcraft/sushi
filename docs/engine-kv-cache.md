@@ -24,6 +24,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
   - **DeepSeek-V4.1 (`deepseek_v41`)**: defaults to stock NVFP4 compressed KV (`288 B/row`) when `--kv-quant` is omitted, accepts explicit `--kv-quant 8` (`sym_i8_gs16`, `576 B/row`, f16 scales; skips FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`), and refuses `4`/`6`/`off`/`16`.
   - **Hy4.1-Flash (`hy_v4_flash`)**: defaults to `kv8` (`sym_i8_gs16`: `c_codes: i8 [512]` + `c_scales: f16 [32]` + `k_pe: bf16 [64]` = `704 B/tok/L`, zero biases), accepts `off`/`0`/`16` (BF16), and refuses `4`/`6` (`src/hy4flash/hy4_flags.zig`).
 
+Hy4.1-Flash bills the full request end but reserves sparse KV incrementally. Prefix restore targets prompt length plus 512 rows, capped at the request end, deferring shrink until rollback or restore when an evicted seat holds more live rows. Forwards grow before arena entry in powers of two through 4,096 rows and multiples of 4,096 thereafter. Parking trims latent and pooled stores asynchronously to live rows plus the billed row-store slack (draining once no other seat is active). Prefix rollback drops stale reach while verify replay keeps its reservation.
+
 ## The kv-quant contract
 
 - **Single read boundary**: every attention path (including batched) reads through `KVCache.denseView` (or `denseViewPacked`). `DenseKVView` exposes codes and scales plus biases for affine caches. Symmetric scales are FP16 and the cache records the dense activation dtype separately.
@@ -57,7 +59,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 ## Growth, reservation, and lifetime
 
 - **Growth rule**: proportional `nextCapacityPolicy` (+25%, capped at 8192) clamped never to exceed the request's bound `KVCache.bound` (`requestEnd` = prompt + clamped `max_tokens` + speculative rows). Every request binds before writing (`generate.reserveRequestCapacity`, or `Trunk.bindOwnRows` for non-request paths); unbound growth fails with `KvCacheUnbound` / `QsaHistoryUnbound`.
-- **Reservation**: every request reserves `requestEnd` up front (`prefill_plan.reservedPrefillTokens`) so decode never grows a buffer. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
+- **Reservation**: admission bills full `requestEnd` (`prefill_plan.reservedPrefillTokens`). On Qwen4 (`longCtxGated`), physical reservation (`prefill_plan.requestHold`, `KVCache.bindRequest`) holds `min(requestEnd, prompt + 512)` up front so prefill incurs zero grow copies, and `KVCache.forwardHold` / `qwen4_store.reserveFor` expand incrementally (+25%, floored at 512, capped at 8192) before arena entry up to `end_tokens`. Other `reservesKvCapacity` archs reserve `requestEnd` up front. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
 - **Shared restore copy**: if a shared prefix buffer exceeds the request's reservation, the first append copies into a request-sized buffer (`copiesSharedRestore`); donated checkouts own buffers (`adoptRestored`) and append in place. Off-grid trimmed copies expose only held rows as `inPlaceCapacity`.
 - **Error safety**: `KVCache.reinit` builds before swapping; handles freed before fallible ops reset immediately (`updateDense`). Lazily copied side-channel states (e.g. `conv1dWithCache` tail) must be named in `evalCadencePoint`.
 
