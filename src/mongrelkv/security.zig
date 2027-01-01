@@ -6,7 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mk = @import("mongrelkv_c");
 
-pub const MAX_PAGE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MONGRELKV_SALT_PREFIX = "mongrelkv:";
 pub const STANDARD_ESCAPE_PREFIX = "standard:";
