@@ -338,13 +338,15 @@ pub const lossless = struct {
     ;
     pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
     pub const fp4_header =
+        \\constant half m5_fp4_lut_h[16] = {
+        \\    0.h, 0.5h, 1.h, 1.5h, 2.h, 3.h, 4.h, 6.h,
+        \\    -0.h, -0.5h, -1.h, -1.5h, -2.h, -3.h, -4.h, -6.h
+        \\};
         \\inline float4 m5_fp4_vec(uint w){
-        \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
-        \\    return float4(as_type<half4>(((c&ushort4(7))<<9)|((c&ushort4(8))<<12)))*16384.f;
+        \\    return float4(half4(m5_fp4_lut_h[w&15u],m5_fp4_lut_h[(w>>4)&15u],m5_fp4_lut_h[(w>>8)&15u],m5_fp4_lut_h[(w>>12)&15u]));
         \\}
         \\inline float2 m5_fp4_pair(uint2 c){
-        \\    ushort2 u=ushort2(c)&ushort2(15);
-        \\    return float2(as_type<half2>(((u&ushort2(7))<<9)|((u&ushort2(8))<<12)))*16384.f;
+        \\    return float2(half2(m5_fp4_lut_h[c.x&15u],m5_fp4_lut_h[c.y&15u]));
         \\}
         \\inline float m5_act(float v,float limit){
         \\    float c=float(bfloat16_t(limit*precise::tanh(float(bfloat16_t(v))/limit)));
@@ -453,43 +455,77 @@ pub const lossless = struct {
         \\M5_HOIST_META(scale_ptr);
         \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
         \\uint rblk_c[2]={row_c[0]*blocks,row_c[1]*blocks};
-        \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
-        \\uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
         \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
         \\if(width==1 || ns==1){
         \\    uint act_off0=FUSE_ACT?(slots[0]/uint(TOPK))*K:uint(slots[0])*uint(PITCH);
         \\    float2 sum0={};
-        \\    #pragma clang loop unroll(disable)
-        \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
-        \\        for(uint j=0;j<4;j++){
-        \\            float4 a,d;
-        \\            if constexpr (sizeof(x[0])==2) {
-        \\                if(ACT_ALIGNED16){
-        \\                    uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
-        \\                    a=float4(as_type<bfloat4>(raw_act.xy));
-        \\                    d=float4(as_type<bfloat4>(raw_act.zw));
+        \\    if(!meta.mode){
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
+        \\            #pragma unroll
+        \\            for(uint c=0;c<2;c++){
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_scale(scale_ptr[size_t(idx)]);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 a,d;
+        \\                if constexpr (sizeof(x[0])==2) {
+        \\                    if(ACT_ALIGNED16){
+        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
+        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
         \\                } else {
         \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
         \\                    a=float4(act[0]); d=float4(act[1]);
         \\                }
-        \\            } else {
-        \\                const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
-        \\                a=float4(act[0]); d=float4(act[1]);
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                }
         \\            }
+        \\        }
+        \\    } else {
+        \\        uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
+        \\        uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+        \\        #pragma clang loop unroll(disable)
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
         \\            #pragma unroll
         \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 a,d;
+        \\                if constexpr (sizeof(x[0])==2) {
+        \\                    if(ACT_ALIGNED16){
+        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
+        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
+        \\                } else {
+        \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                    a=float4(act[0]); d=float4(act[1]);
+        \\                }
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                }
         \\            }
         \\        }
         \\    }
@@ -510,45 +546,89 @@ pub const lossless = struct {
         \\    for(uint s=0;s<width;s++)
         \\        act_off[s]=s<ns?(FUSE_ACT?(slots[s]/uint(TOPK))*K:uint(slots[s])*uint(PITCH)):0u;
         \\    float2 sum[width]={};
-        \\    #pragma clang loop unroll(disable)
-        \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
-        \\        for(uint j=0;j<4;j++){
-        \\            float4 lo[2],hi[2];
+        \\    if(!meta.mode){
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
         \\            #pragma unroll
         \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                lo[c]=m5_fp4_vec(v);
-        \\                hi[c]=m5_fp4_vec(v>>16);
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_scale(scale_ptr[size_t(idx)]);
         \\            }
         \\            #pragma unroll
-        \\            for(uint s=0;s<width;s++) if(s<ns){
-        \\                float4 a,d;
-        \\                if constexpr (sizeof(x[0])==2) {
-        \\                    if(ACT_ALIGNED16){
-        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
-        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
-        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 lo[2],hi[2];
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    lo[c]=m5_fp4_vec(v);
+        \\                    hi[c]=m5_fp4_vec(v>>16);
+        \\                }
+        \\                #pragma unroll
+        \\                for(uint s=0;s<width;s++) if(s<ns){
+        \\                    float4 a,d;
+        \\                    if constexpr (sizeof(x[0])==2) {
+        \\                        if(ACT_ALIGNED16){
+        \\                            uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
+        \\                            a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                            d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                        } else {
+        \\                            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                            a=float4(act[0]); d=float4(act[1]);
+        \\                        }
         \\                    } else {
         \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
         \\                        a=float4(act[0]); d=float4(act[1]);
         \\                    }
-        \\                } else {
-        \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-        \\                    a=float4(act[0]); d=float4(act[1]);
+        \\                    #pragma unroll
+        \\                    for(uint c=0;c<2;c++)
+        \\                        sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                }
+        \\            }
+        \\        }
+        \\    } else {
+        \\        uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
+        \\        uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+        \\        #pragma clang loop unroll(disable)
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
+        \\            #pragma unroll
+        \\            for(uint c=0;c<2;c++){
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 lo[2],hi[2];
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    lo[c]=m5_fp4_vec(v);
+        \\                    hi[c]=m5_fp4_vec(v>>16);
         \\                }
         \\                #pragma unroll
-        \\                for(uint c=0;c<2;c++)
-        \\                    sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                for(uint s=0;s<width;s++) if(s<ns){
+        \\                    float4 a,d;
+        \\                    if constexpr (sizeof(x[0])==2) {
+        \\                        if(ACT_ALIGNED16){
+        \\                            uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
+        \\                            a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                            d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                        } else {
+        \\                            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                            a=float4(act[0]); d=float4(act[1]);
+        \\                        }
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
+        \\                    #pragma unroll
+        \\                    for(uint c=0;c<2;c++)
+        \\                        sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                }
         \\            }
         \\        }
         \\    }
@@ -571,9 +651,9 @@ pub const lossless = struct {
     pub const sort_source = mxfp4_nax.sort_source;
     const nax_header = decoder_header ++ "\n" ++ mxfp4_nax.gemm_header;
 
-    // Each SIMD group computes one 16x32 MPP tile. Each K=32 dot is bounded by
-    // 32*127*12 = 48768, exact in i32 and f32. Adjacent blocks have independent
-    // activation scales, so combining their integer sums would lose precision.
+    // Four SGs compute one 16x64 MPP tile (64 rows x 64 cols). Each K=32 dot is bounded
+    // by 32*127*12 = 48768, exact in i32 and f32; adjacent blocks have independent scales,
+    // so integer sums combine only through the per-block FP32 fma.
     pub const nax_source =
         \\uint win=threadgroup_position_in_grid.y*3, live=simd_broadcast_first(windows[win+2]);
         \\if(!live) return;
@@ -581,48 +661,109 @@ pub const lossless = struct {
         \\uint width=simd_broadcast_first(expert_h[e]);
         \\uint N=FUSE_ACT?width:uint(L), K=FUSE_ACT?uint(L):width, blocks=K/32;
         \\uint stride=FUSE_ACT?K:uint(PITCH);
-    ++ "\n" ++ mxfp4_nax.nax_tile_coords ++ "\n" ++
+        \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup, tid=thread_index_in_threadgroup;
+        \\uint ox=((lane&1)+((lane>>2)&2))*4, oy=((lane>>1)&3)+((lane>>2)&4);
+        \\uint tile=threadgroup_position_in_grid.x*64;
         \\if(tile>=N) return;
-        \\// Gather the sixteen source rows once per SIMD group.
-        \\uint route=start+min(m+(lane&15),live-1);
-        \\if(FUSE_ACT) route=slots[route]/uint(TOPK);
-        \\uint a0=simd_shuffle(route,oy), a1=simd_shuffle(route,oy+8);
+        \\uint m=sg*16, row=m+oy;
+        \\uint r0=start+min(row,live-1), r1=start+min(row+8,live-1);
+        \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
         \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
-        \\alignas(8) threadgroup uint2 bT_tg[2][2][8][2][16];
-        \\alignas(4) threadgroup uchar exps[2][2][64];
-    ++ "\n" ++ mxfp4_nax.nax_op_init ++ "\n" ++
+        \\alignas(16) threadgroup int8_t ws_tg[2][2][64*32];
+        \\alignas(16) threadgroup float exps[2][2][64];
+        \\constexpr auto desc=matmul2d_descriptor(16,64,32,false,true,false,matmul2d_descriptor::mode::multiply);
+        \\matmul2d<desc,execution_simdgroup> op;
+        \\using bt_t=tensor<threadgroup int8_t,extents<int,32,64>,tensor_inline>;
+        \\auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
+        \\auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,bt_t,int32_t>();
+        \\float4 acc0[4]={}, acc1[4]={};
         \\M5_HOIST_META(scales);
-        \\uint scale_row=tile+(sg&1)*32+lane;
+        \\uint lcol=tid>>1, lqhalf=tid&1, wrow=tile+lcol;
+        \\bool wvalid=wrow<N;
+        \\uint scol=tid&63, st=tid>>6, scale_row=tile+scol;
         \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-        \\uint origin=sg<4 && blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
-        \\uint wr=tile+sg*8+oy;
-        \\uint dst=oy%4+(lane&1)*4+(oy&4)*2;
-        \\uint part=(sg>>1)+((lane&8)>>1);
+        \\uint origin=(blocks && meta.mode==2 && scale_row<N)?row_base[meta.roff+scale_row]:0;
         \\for(uint k=0;k<blocks;k+=2){
-        \\    // Adjacent lanes load the same eight bytes of successive blocks.
-        \\    uint block=k+(lane&1);
         \\    uint buf=(k>>1)&1;
-        \\    size_t p=size_t(wr)*(K/2)+block*16+(lane&8);
-        \\    uint2 pair=wr<N && block<blocks?*(const device uint2*)(bank+p):uint2(0);
-        \\    // Exchange the inner words to keep both threadgroup stores contiguous.
-        \\    uint other=simd_shuffle_xor((lane&1)?pair.x:pair.y,1);
-        \\    uint2 words=(lane&1)?uint2(other,pair.y):uint2(pair.x,other);
         \\    #pragma clang loop unroll(full)
-        \\    for(uint h=0;h<2;h++){
-        \\        uint word=words[h];
-        \\        bT_tg[buf][h][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
+        \\    for(uint t=0;t<2;t++){
+        \\        uint block=k+t;
+        \\        uint2 pair=uint2(0);
+        \\        if(wvalid && block<blocks) pair=*(const device uint2*)(bank+size_t(wrow)*(K/2)+block*16+lqhalf*8);
+        \\        uint4 up=uint4(unpack4(ushort(pair.x)),unpack4(ushort(pair.x>>16)),unpack4(ushort(pair.y)),unpack4(ushort(pair.y>>16)));
+        \\        *(threadgroup uint4*)(ws_tg[buf][t]+lcol*32+lqhalf*16)=up;
         \\    }
-        \\    if(sg<4 && scale_row<N && k+(sg>>1)<blocks)
-        \\        exps[buf][sg>>1][(sg&1)*32+lane]=m5_decode_ue8m0_scale_hoisted(
-        \\            meta,scale_row*blocks+k+(sg>>1),padding,origin,scales,scales,esc_idx,esc_val);
+        \\    if(scale_row<N && k+st<blocks){
+        \\        exps[buf][st][scol]=m5_load_scale(meta,scale_row*blocks+k+st,padding,origin,scales,esc_idx,esc_val);
+        \\    } else
+        \\        exps[buf][st][scol]=0.0f;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    if(m>=live || tile+(sg&1)*32>=N) continue;
+        \\    if(m>=live) continue;
+        \\    #pragma clang loop unroll(full)
         \\    for(uint t=0;t<2;t++){
         \\        if(k+t>=blocks) break;
-    ++ "\n" ++ mxfp4_nax.naxMppStep("stride", "(stride/32)", "(k+t)", "bT_tg[buf][t][(h&4)+(sg&1)*2+((h>>1)&1)][h&1][lane>>1][lane&1]", "exps[buf][t]") ++ "\n" ++
+        \\        thread uint *ap=(thread uint*)&left;
+        \\        const device int8_t *x0=x+size_t(a0)*stride+(k+t)*32+ox;
+        \\        const device int8_t *x1=x+size_t(a1)*stride+(k+t)*32+ox;
+        \\        ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;
+        \\        ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);
+        \\        bt_t b_blk(&ws_tg[buf][t][0],extents<int,32,64>(),array<int,2>{1,32});
+        \\        float s0=0.5f*xs[size_t(a0)*(stride/32)+(k+t)], s1=0.5f*xs[size_t(a1)*(stride/32)+(k+t)];
+        \\        op.run(left,b_blk,c);
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint nb=0;nb<4;nb++){
+        \\            float4 sw=*(threadgroup float4*)(&exps[buf][t][nb*16+ox]);
+        \\            float4 lo=float4(float(c[nb*8+0]),float(c[nb*8+1]),float(c[nb*8+2]),float(c[nb*8+3]));
+        \\            float4 hi=float4(float(c[nb*8+4]),float(c[nb*8+5]),float(c[nb*8+6]),float(c[nb*8+7]));
+        \\            #pragma clang loop unroll(full)
+        \\            for(uint i=0;i<4;i++){
+        \\                acc0[nb][i]=fma(lo[i],s0*sw[i],acc0[nb][i]);
+        \\                acc1[nb][i]=fma(hi[i],s1*sw[i],acc1[nb][i]);
+        \\            }
+        \\        }
         \\    }
         \\}
-    ++ "\n" ++ mxfp4_nax.naxEpilogue("m>=live || tile+(sg&1)*32>=N", "uint(PITCH)");
+        \\if(m>=live) return;
+        \\#pragma clang loop unroll(full)
+        \\for(uint qhalf=0;qhalf<2;qhalf++){
+        \\    if(tile+qhalf*32>=N) continue;
+        \\    uint colbase=tile+qhalf*32+ox;
+        \\    if(FUSE_ACT){
+        \\        float4 v0[2], v1[2];
+        \\        v0[0]=relu2(acc0[2*qhalf],as_type<float>(CLAMP)); v0[1]=relu2(acc0[2*qhalf+1],as_type<float>(CLAMP));
+        \\        v1[0]=relu2(acc1[2*qhalf],as_type<float>(CLAMP)); v1[1]=relu2(acc1[2*qhalf+1],as_type<float>(CLAMP));
+        \\        float4 mx0=max(v0[0],v0[1]), mx1=max(v1[0],v1[1]);
+        \\        float p0=max(max(mx0.x,mx0.y),max(mx0.z,mx0.w));
+        \\        float p1=max(max(mx1.x,mx1.y),max(mx1.z,mx1.w));
+        \\        p0=max(p0,simd_shuffle_xor(p0,1)); p0=max(p0,simd_shuffle_xor(p0,8));
+        \\        p1=max(p1,simd_shuffle_xor(p1,1)); p1=max(p1,simd_shuffle_xor(p1,8));
+        \\        float sx0=precise::divide(p0,127.0f), sx1=precise::divide(p1,127.0f);
+        \\        if(row<live){
+        \\            size_t off=size_t(start+row)*uint(PITCH)+colbase;
+        \\            if(ox==0) qs[off/32]=sx0;
+        \\            *(device char4*)(q+off)=sx0==0?char4(0):char4(rint(min(precise::divide(v0[0],float4(sx0)),127.0f)));
+        \\            *(device char4*)(q+off+16)=sx0==0?char4(0):char4(rint(min(precise::divide(v0[1],float4(sx0)),127.0f)));
+        \\        }
+        \\        if(row+8<live){
+        \\            size_t off=size_t(start+row+8)*uint(PITCH)+colbase;
+        \\            if(ox==0) qs[off/32]=sx1;
+        \\            *(device char4*)(q+off)=sx1==0?char4(0):char4(rint(min(precise::divide(v1[0],float4(sx1)),127.0f)));
+        \\            *(device char4*)(q+off+16)=sx1==0?char4(0):char4(rint(min(precise::divide(v1[1],float4(sx1)),127.0f)));
+        \\        }
+        \\    } else {
+        \\        if(row<live){
+        \\            size_t off=size_t(slots[start+row])*N+colbase;
+        \\            *(device float4*)(pairs+off)=acc0[2*qhalf];
+        \\            *(device float4*)(pairs+off+16)=acc0[2*qhalf+1];
+        \\        }
+        \\        if(row+8<live){
+        \\            size_t off=size_t(slots[start+row+8])*N+colbase;
+        \\            *(device float4*)(pairs+off)=acc1[2*qhalf];
+        \\            *(device float4*)(pairs+off+16)=acc1[2*qhalf+1];
+        \\        }
+        \\    }
+        \\}
+    ;
 
     pub const mix_source = mxfp4_nax.mix_source;
 
@@ -1974,7 +2115,7 @@ pub const gdp = struct {
         // One group owns a complete head for the gate's 32-lane float2 reduction.
         .{
             .name = "sushi_m5_gdp_step1",
-            .inputs = &.{ input("packed_in", .bfloat16), input("filter", .bfloat16), input("hist", .float32), input("alog", .float32), input("bias", .float32), input("weight", .bfloat16) },
+            .inputs = &.{ input("packed_in", .bfloat16), input("filter", .bfloat16), input("alog", .float32), input("bias", .float32), input("weight", .bfloat16) },
             .outputs = &.{ output("state", .float32), output("out", .bfloat16), output("next_hist", .float32) },
             .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } },
             .source =
@@ -4459,8 +4600,9 @@ pub const moe = struct {
     pub const router_source =
         \\uint lane=thread_index_in_simdgroup, t=threadgroup_position_in_grid.y;
         \\uint n=uint(NUM_EXPERTS), topk=uint(TOPK);
-        \\const bool has_mult=!BIAS_ON_LOGITS && (uint(bias_shape[0])==2u*n);
-        \\m5_route_row(logits+size_t(t)*n,bias,ids+size_t(t)*topk,weights+size_t(t)*topk,
+        \\const uint bw=uint(bias_ndim==1?bias_shape[0]:bias_shape[1]);
+        \\const bool has_mult=!BIAS_ON_LOGITS && bw==2u*n;
+        \\m5_route_row(logits+size_t(t)*n,bias+(bias_ndim==1?0:size_t(t)*bw),ids+size_t(t)*topk,weights+size_t(t)*topk,
         \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
     ;
 
